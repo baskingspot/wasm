@@ -6,6 +6,19 @@ Working notes for AI coding agents in baskingspot/wasm.
 
 WebAssembly in Zig: a core validator and interpreter, and a WASI preview1 host. It is incubating: unstable, with no promises about its API.
 
+The repository is a scaffold. `docs/slop/design.md` holds the scope, the layers, and the open decisions. `docs/slop/recon.md` records the facts checked before the kickoff. Read both before changing the shape.
+
+## Sources of truth
+
+- WebAssembly Core Specification 2.0 (`https://webassembly.github.io/spec/core/`) is the format and semantics authority. `docs/slop/design.md` holds the in-scope feature list and the cut list.
+- `WebAssembly/testsuite` mirrors the core spec tests and the proposal tests. Do not edit vendored tests. Record every skipped case in `docs/slop/`.
+- Zig's `std/os/wasi.zig` is the guest-side preview1 list: 45 functions under `wasi_snapshot_preview1`.
+- The import module name is `wasi_snapshot_preview1`. WASI 0.2 components, wasm GC, SIMD, threads, and Emscripten are out of scope for v1.
+
+## What the org has
+
+`baskingspot/quic` has the same one-repository, several-modules shape (core, TLS driver, std.Io driver). `baskingspot/testingx` runs tests and benchmarks, `baskingspot/cli` parses flags, and `baskingspot/stdx` holds containers. Zig std has `std.wasm` opcode and type constants only, and `std/os/wasi.zig` is the guest side of the ABI, not a host.
+
 ## Environment
 
 Zig 0.17, the current stable. The flake is the tool contract, from `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig, `ziglint`, and the base tools. Nothing comes from the system PATH. The shell is already in it, so run commands directly. For another directory's dev shell, use `direnv exec <dir> <command>`. The justfile is the command interface: `just test`, `just lint`, `just ci`. Run `just fmt` before you commit.
@@ -18,6 +31,9 @@ Zig 0.17, the current stable. The flake is the tool contract, from `baskingspot/
 - Gate commands on their exit codes, and claim only what you ran.
 - Format with `ziglint fmt` and lint with `ziglint`. `just fmt` and `just lint` run both.
 - A dependency a user does not need is lazy. Call `b.lazyDependency`, and put every use that needs a value inside `if (dep) |d| { ... }`. The first configure pass returns null, and the build runner fetches the package after it. An unwrap outside that block panics, and it reads as a broken build script. A warm `zig-pkg` hides this, so check with `rm -rf zig-pkg .zig-cache && zig build test`.
+- Layering: `wasm` never imports `wasm-wasi`, and `wasm-wasi` imports `wasm`. The core does no I/O, reads no clock, and takes no allocator except at instantiation.
+- Fuel, memory cap, call depth, and table cap stay in from the start. A change that makes a trap non-deterministic is wrong.
+- `docs/slop/design.md` is the scope contract. Changing the cut list or the layering starts there.
 - This repo's GitHub settings come from `baskingspot/.github`, with `just settings`. Do not change them by hand.
 - To graduate the project, follow the `baskingspot-new-repo` skill: logos, a real README, and the audit passing.
 

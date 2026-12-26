@@ -16,7 +16,7 @@ lint:
     ziglint
     ziglint fmt --check src build.zig
     nix fmt -- --ci
-    oxfmt --check README.md AGENTS.md .github
+    oxfmt --check README.md AGENTS.md CHANGELOG.md docs/slop .github
     actionlint
     zizmor .
     just --fmt --check
@@ -26,7 +26,7 @@ lint:
 fmt:
     ziglint fmt src build.zig
     nix fmt
-    oxfmt README.md AGENTS.md .github
+    oxfmt README.md AGENTS.md CHANGELOG.md docs/slop .github
     just --fmt
 
 [doc("Everything CI runs")]

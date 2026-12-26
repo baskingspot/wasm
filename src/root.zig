@@ -1,19 +1,12 @@
-//! By convention, root.zig is the root source file when making a package.
+//! WebAssembly in Zig: a core validator and interpreter, and a WASI preview1
+//! host.
+//!
+//! This repository is a scaffold. The scope, layers, and open decisions are in
+//! `docs/slop/design.md`; the facts checked before the kickoff are in
+//! `docs/slop/recon.md`. No runtime is implemented here.
 
 const std = @import("std");
-const Io = std.Io;
 
-/// This is a documentation comment to explain the `printAnotherMessage` function below.
-///
-/// Accepting an `Io.Writer` instance is a handy way to write reusable code.
-pub fn printAnotherMessage(writer: *Io.Writer) Io.Writer.Error!void {
-    try writer.writeAll("Run `zig build test` to run the tests.\n");
-}
-
-pub fn add(a: i32, b: i32) i32 {
-    return a + b;
-}
-
-test "basic add functionality" {
-    try std.testing.expect(add(3, 7) == 10);
+test {
+    std.testing.refAllDecls(@This());
 }
