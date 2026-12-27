@@ -9,7 +9,8 @@ const std = @import("std");
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
-const unicode = std.unicode;
+
+const stdx = @import("stdx");
 
 const header_size = 8;
 const custom_section_id = 0;
@@ -77,7 +78,7 @@ fn parseFunctionNames(payload: []const u8, names: []?[]const u8) void {
         // First well-formed name for an index wins; later duplicates and
         // invalid UTF-8 names are dropped.
         if (names[func_index] != null) continue;
-        if (!unicode.utf8ValidateSlice(name)) continue;
+        if (stdx.utf8.validUpTo(name) != name.len) continue;
         names[func_index] = name;
     }
 }
@@ -180,7 +181,7 @@ test "duplicate, out-of-range, and invalid entries are ignored" {
     try appendLebU32(gpa, &func_names, 9);
     try appendName(gpa, &func_names, "out-of-range");
     try appendLebU32(gpa, &func_names, 1);
-    try appendName(gpa, &func_names, "\xFF\xFE");
+    try appendName(gpa, &func_names, "ok\xFFtail");
 
     var payload: std.ArrayList(u8) = .empty;
     defer payload.deinit(gpa);

@@ -20,7 +20,7 @@ wast *ARGS:
 acceptance:
     zig build acceptance --summary all
 
-[doc("Run the interpreter benchmarks in ReleaseFast; args pass to the binary: just bench --iterations=50000 --filter=memory. The numbers are not claims")]
+[doc("Run the interpreter benchmarks through testingx's Go benchmark engine; args pass through: just bench --benchtime=250ms --filter=Numeric. The numbers are not claims")]
 [group("bench")]
 bench *ARGS:
     zig build bench -- {{ ARGS }}

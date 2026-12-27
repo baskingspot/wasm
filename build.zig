@@ -4,12 +4,17 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    // stdx's `utf8` validates names in the decoder and the name section. It is
+    // part of the module: a consumer resolves it through this import.
+    const stdx_dep = b.dependency("stdx", .{ .target = target, .optimize = optimize });
+
     // The two exported modules are layered. `wasm` is the core and knows
     // nothing about `wasm-wasi`; `wasm-wasi` imports `wasm`.
     const mod = b.addModule("wasm", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
+        .imports = &.{.{ .name = "stdx", .module = stdx_dep.module("stdx") }},
     });
 
     const wasi = b.addModule("wasm-wasi", .{
@@ -21,19 +26,33 @@ pub fn build(b: *std.Build) void {
         },
     });
 
-    // Everything below is developer-only. Returning early keeps dependencies
-    // out of a consumer's fetch graph.
+    // Everything below is developer-only. Returning early keeps testingx out
+    // of a consumer's fetch graph.
     if (b.pkg_hash.len != 0) return;
+
+    // testingx provides the test runner and the bench engine. It is lazy
+    // because only the root build uses it; a consumer never fetches it. On the
+    // first configure pass it is not fetched yet, `dependencyLazy` returns
+    // null, and the build runner fetches it and reruns this script.
+    const testingx_dep = b.dependencyLazy("testingx", .{ .target = target }) catch null;
+    const test_runner: ?std.Build.Step.Compile.TestRunner = if (testingx_dep) |dep|
+        .{ .path = dep.path("src/runner.zig"), .mode = .simple }
+    else
+        null;
 
     const test_step = b.step("test", "Run the unit tests");
 
-    const mod_tests = b.addTest(.{ .root_module = mod });
+    const mod_tests = b.addTest(.{ .root_module = mod, .test_runner = test_runner });
     const run_mod_tests = b.addRunArtifact(mod_tests);
+    // One filter is forwarded to both test binaries, so a filter that matches
+    // none of one suite's tests passes it instead of failing the run.
+    run_mod_tests.addArg("--allow-empty-filter");
     run_mod_tests.addPassthruArgs();
     test_step.dependOn(&run_mod_tests.step);
 
-    const wasi_tests = b.addTest(.{ .root_module = wasi });
+    const wasi_tests = b.addTest(.{ .root_module = wasi, .test_runner = test_runner });
     const run_wasi_tests = b.addRunArtifact(wasi_tests);
+    run_wasi_tests.addArg("--allow-empty-filter");
     run_wasi_tests.addPassthruArgs();
     test_step.dependOn(&run_wasi_tests.step);
 
@@ -156,28 +175,29 @@ pub fn build(b: *std.Build) void {
     run_check.addFileArg(run_wasm_exe.getEmittedBin());
     acceptance_step.dependOn(&run_check.step);
 
-    // The benchmarks are always ReleaseFast, whatever -Doptimize says. The
-    // bench executable gets its own ReleaseFast `wasm` module so the
-    // interpreter it times is optimized too, not the shared `mod`.
-    const bench_step = b.step("bench", "Run the interpreter benchmarks (ReleaseFast)");
-    const bench_mod = b.createModule(.{
-        .root_source_file = b.path("src/root.zig"),
-        .target = target,
-        .optimize = .ReleaseFast,
-    });
-    const bench_exe = b.addExecutable(.{
-        .name = "bench",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("bench/main.zig"),
+    // The benchmarks run through testingx's Go-style benchmark engine. The
+    // bench module is always `.fast`, whatever -Doptimize says: testingx keeps
+    // each imported module's optimize mode, and the suite itself is built fast,
+    // so sharing `mod` would measure safety-checked code against fast baselines.
+    if (b.lazyImport(@This(), "testingx")) |testingx| {
+        const dep = testingx_dep orelse unreachable;
+        const bench_mod = b.createModule(.{
+            .root_source_file = b.path("src/root.zig"),
             .target = target,
-            .optimize = .ReleaseFast,
+            .optimize = .fast,
+            .imports = &.{.{ .name = "stdx", .module = stdx_dep.module("stdx") }},
+        });
+        const run_bench = testingx.addBench(b, .{
+            .module = dep.module("testingx"),
+            .root_source_file = b.path("bench/bench.zig"),
             .imports = &.{.{ .name = "wasm", .module = bench_mod }},
-        }),
-    });
-    const run_bench = b.addRunArtifact(bench_exe);
-    run_bench.setCwd(b.path("."));
-    run_bench.addPassthruArgs();
-    bench_step.dependOn(&run_bench.step);
+            .target = target,
+        });
+        run_bench.setCwd(b.path("."));
+        run_bench.addPassthruArgs();
+        const bench_step = b.step("bench", "Run the interpreter benchmarks (testingx)");
+        bench_step.dependOn(&run_bench.step);
+    }
 
     // The fuzz entry point mutates seed modules through decode, validate,
     // spawn, and call. It runs with the standard optimize option (Debug by

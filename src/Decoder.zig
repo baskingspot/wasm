@@ -12,7 +12,8 @@ const maxInt = std.math.maxInt;
 const mem = std.mem;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
-const utf8ValidateSlice = std.unicode.utf8ValidateSlice;
+
+const stdx = @import("stdx");
 
 const raw_mod = @import("RawModule.zig");
 const CodeEntry = raw_mod.CodeEntry;
@@ -843,7 +844,7 @@ fn parseBytes(cur: *Cursor) DecodeError![]const u8 {
 
 fn parseName(cur: *Cursor) DecodeError![]const u8 {
     const name = try parseBytes(cur);
-    if (!utf8ValidateSlice(name)) {
+    if (stdx.utf8.validUpTo(name) < name.len) {
         @branchHint(.cold);
         return error.BadUtf8;
     }
@@ -1222,6 +1223,8 @@ test "import section rejects unknown kinds and invalid names" {
     try expectError(error.BadElemKind, header ++ "\x02\x06\x01\x01\x6D\x01\x74\x04");
     try expectError(error.BadUtf8, header ++ "\x02\x03\x01\x01\xFF");
     try expectError(error.BadUtf8, header ++ "\x02\x06\x01\x01\x6D\x01\xFF\x00\x00");
+    // Invalid UTF-8 after a valid ASCII prefix is rejected too.
+    try expectError(error.BadUtf8, header ++ "\x02\x08\x01\x03ok\xFF\x01f\x00");
     try expectError(error.ThreadsUnsupported, header ++ "\x02\x08\x01\x01\x6D\x01\x74\x02\x02\x01");
 }
 
