@@ -457,6 +457,19 @@ const Parser = struct {
                     const text = try self.concatStrings(kids[i + 1 ..]);
                     return .{ .id = id, .form = .{ .quote = text } };
                 }
+                if (std.mem.eql(u8, kw, "definition")) {
+                    // 3.0 `(module definition ...)`: the module body follows
+                    // the keyword. The raw source is kept so the runner can
+                    // hand it to wasm-tools; the runner line-skips these
+                    // forms when wasm-tools rejects the keyword.
+                    i += 1;
+                    if (i >= kids.len) return .{ .id = id, .form = .empty };
+                    const body = kids[i];
+                    return switch (self.tree.nodes[body].kind) {
+                        .list => .{ .id = id, .form = .{ .text = try self.dupSpan(idx) } },
+                        else => self.fail(error.UnexpectedToken, body, "expected module form"),
+                    };
+                }
                 return self.fail(error.UnexpectedToken, first, "expected module form");
             },
             .list => return .{ .id = id, .form = .{ .text = try self.dupSpan(idx) } },
@@ -961,6 +974,51 @@ test "module forms: empty, text, binary, quote, named" {
 
     try testing.expectEqualStrings("$q", cmds[6].module.id.?);
     try testing.expectEqualStrings("(module)", cmds[6].module.form.quote);
+}
+
+test "module definition form keeps raw source" {
+    const src =
+        \\ (module definition (memory 65536))
+        \\ (module $M definition (table 0xffff_ffff funcref))
+        \\ (module definition)
+    ;
+    var parsed = try testParse(src);
+    defer parsed.deinit();
+    const cmds = parsed.slice();
+    try testing.expectEqual(@as(usize, 3), cmds.len);
+    try testing.expect(cmds[0].module.form == .text);
+    try testing.expectEqualStrings(
+        "(module definition (memory 65536))",
+        cmds[0].module.form.text,
+    );
+    try testing.expectEqualStrings("$M", cmds[1].module.id.?);
+    try testing.expect(cmds[1].module.form == .text);
+    try testing.expectEqualStrings(
+        "(module $M definition (table 0xffff_ffff funcref))",
+        cmds[1].module.form.text,
+    );
+    try testing.expect(cmds[2].module.form == .empty);
+}
+
+test "comment-spliced module forms and underscore unicode escapes" {
+    const src =
+        \\ ( ;;comment
+        \\ module;;comment
+        \\ );;comment
+        \\ (;comment;)((;comment;)
+        \\ (;comment;)module(;comment;)
+        \\ (;comment;))(;comment;)
+        \\ (module (func (export "\u{1_F600}") (result i32) (i32.const 1)))
+        \\ (assert_return (invoke "\u{1_F600}") (i32.const 1))
+    ;
+    var parsed = try testParse(src);
+    defer parsed.deinit();
+    const cmds = parsed.slice();
+    try testing.expectEqual(@as(usize, 4), cmds.len);
+    try testing.expect(cmds[0].module.form == .empty);
+    try testing.expect(cmds[1].module.form == .empty);
+    try testing.expect(cmds[2].module.form == .text);
+    try testing.expectEqualStrings("\xf0\x9f\x98\x80", cmds[3].action().?.name());
 }
 
 test "register, invoke, get and input/output/meta" {

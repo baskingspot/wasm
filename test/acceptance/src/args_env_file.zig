@@ -17,8 +17,8 @@
 //! working directory.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const Io = std.Io;
+const builtin = @import("builtin");
 
 const preopen_name = "scratch";
 const file_name = "note.txt";
@@ -41,7 +41,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer dir.close(io);
 
-    const payload = try std.fmt.allocPrint(arena, "arg={s} env={s}\n", .{ arg_text, env_text });
+    const payload = try arena.print("arg={s} env={s}\n", .{ arg_text, env_text });
     try dir.writeFile(io, .{ .sub_path = file_name, .data = payload });
     const contents = try dir.readFileAlloc(io, file_name, arena, .limited(4096));
 

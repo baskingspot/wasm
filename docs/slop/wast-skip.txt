@@ -266,6 +266,9 @@ align.wast:280	text-format (module quote ...)
 align.wast:286	text-format (module quote ...)
 align.wast:292	text-format (module quote ...)
 align.wast:298	text-format (module quote ...)
+align.wast:967	3.0 memop flags encoding (v1 reports alignment error)
+align.wast:986	3.0 memop flags encoding (v1 reports alignment error)
+align.wast:1016	64-bit offset/align text form rejected by wasm-tools
 binary.wast:1237	typed-ref/GC (s33 ref type)
 binary.wast:1246	typed-ref/GC (s33 ref type)
 block.wast:421	text-format (module quote ...)
@@ -567,12 +570,16 @@ const.wast:422	text-format (module quote ...)
 const.wast:427	text-format (module quote ...)
 const.wast:431	text-format (module quote ...)
 data.wast:38	text-format (module quote ...)
+data.wast:94	3.0 global.get of a defined immutable global in a const expr
+data.wast:95	3.0 global.get of a defined immutable global in a const expr
 elem.wast:87	typed-ref/GC
 elem.wast:95	text-format (module quote ...)
 elem.wast:99	text-format (module quote ...)
 elem.wast:103	text-format (module quote ...)
 elem.wast:107	text-format (module quote ...)
 elem.wast:111	text-format (module quote ...)
+elem.wast:199	3.0 global.get of a defined immutable global in a const expr
+elem.wast:203	3.0 global.get of a defined immutable global in a const expr
 elem.wast:336	typed-ref/GC
 elem.wast:469	typed-ref/GC
 elem.wast:474	typed-ref/GC (binary table init expr)
@@ -794,6 +801,8 @@ global.wast:280	depends on skipped module (externref)
 global.wast:281	depends on skipped module (externref)
 global.wast:282	depends on skipped module (externref)
 global.wast:343	externref
+global.wast:373	3.0 global.get of a defined immutable global in a const expr
+global.wast:374	3.0 global.get of a defined immutable global in a const expr
 global.wast:634	typed-ref/GC
 global.wast:659	depends on skipped module (typed-ref/GC)
 global.wast:660	depends on skipped module (typed-ref/GC)
@@ -1022,6 +1031,7 @@ loop.wast:782	text-format (module quote ...)
 loop.wast:786	text-format (module quote ...)
 loop.wast:791	text-format (module quote ...)
 loop.wast:795	text-format (module quote ...)
+memory.wast:8	3.0 module definition text form (wasm-tools rejects)
 memory.wast:242	text-format (module quote ...)
 memory.wast:246	text-format (module quote ...)
 memory.wast:250	text-format (module quote ...)
@@ -1191,6 +1201,7 @@ store.wast:80	text-format (module quote ...)
 store.wast:87	text-format (module quote ...)
 store.wast:95	text-format (module quote ...)
 store.wast:102	text-format (module quote ...)
+table.wast:9	3.0 module definition text form (wasm-tools rejects)
 table.wast:12	typed-ref/GC
 table.wast:13	externref, typed-ref/GC
 table.wast:14	typed-ref/GC

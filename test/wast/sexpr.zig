@@ -4,7 +4,9 @@
 //!
 //! - lists: `( ... )`
 //! - atoms: a run of bytes that are not whitespace, parentheses, or `"`;
-//!   atoms borrow their slice of the source
+//!   an atom also ends before a `;;` line-comment marker, so `module;;x` is
+//!   the atom `module` followed by a comment; atoms borrow their slice of the
+//!   source
 //! - strings: `"..."` with WAT escapes, decoded into freshly allocated UTF-8
 //!   bytes
 //! - line comments: `;;` through the end of the line
@@ -204,7 +206,13 @@ const Parser = struct {
 
     fn parseAtom(p: *Parser) Error!u32 {
         const start = p.pos;
-        while (p.pos < p.source.len and isAtomChar(p.source[p.pos])) p.pos += 1;
+        while (p.pos < p.source.len and isAtomChar(p.source[p.pos])) {
+            // A line comment may start in the middle of an atom-shaped run:
+            // `module;;comment` is `module` followed by a comment.
+            if (p.source[p.pos] == ';' and
+                p.pos + 1 < p.source.len and p.source[p.pos + 1] == ';') break;
+            p.pos += 1;
+        }
         return p.pushNode(.{
             .kind = .{ .atom = p.source[start..p.pos] },
             .start = @intCast(start),
@@ -285,6 +293,14 @@ const Parser = struct {
             if (c == '}') {
                 p.pos += 1;
                 break;
+            }
+            if (c == '_') {
+                // WAT permits underscores between hex digits: `\u{1_F600}`.
+                if (digits == 0) return error.InvalidEscape;
+                if (p.pos + 1 >= p.source.len) return error.UnterminatedString;
+                if (hexDigit(p.source[p.pos + 1]) == null) return error.InvalidEscape;
+                p.pos += 1;
+                continue;
             }
             const d = hexDigit(c) orelse return error.InvalidEscape;
             // Saturate once the value cannot possibly be a scalar value, so
@@ -367,6 +383,8 @@ fn checkInvariants(tree: *const Tree, source: []const u8) !void {
                 try testing.expect(a.len > 0);
                 try testing.expectEqualStrings(a, source[n.start..n.end]);
                 for (a) |c| try testing.expect(isAtomChar(c));
+                // A line-comment marker ends the atom; it never contains one.
+                try testing.expect(std.mem.find(u8, a, ";;") == null);
                 try testing.expect(tree.head(@intCast(idx)) != null);
             },
             .string => {
@@ -562,6 +580,77 @@ test "comments adjacent to atoms and parens" {
     try expectSpan(&tree, 1, 7, 8);
     try expectList(&tree, 2, &[_]u32{ 0, 1 });
     try expectSpan(&tree, 2, 0, 9);
+    try checkInvariants(&tree, src);
+}
+
+test "line comment marker ends an atom" {
+    // `module;;comment` (comments.wast) is the atom `module`, then a comment.
+    const src = "( ;;comment\nmodule;;comment\n);;comment";
+    var tree = try parse(testing.allocator, src);
+    defer tree.deinit();
+
+    try testing.expectEqual(@as(usize, 1), tree.roots.len);
+    const root = tree.roots[0];
+    try testing.expectEqualStrings("module", tree.head(root).?);
+    const children = tree.node(root).kind.list;
+    try testing.expectEqual(@as(usize, 1), children.len);
+    try expectAtom(&tree, children[0], "module");
+    try expectSpan(&tree, children[0], 12, 18);
+    try checkInvariants(&tree, src);
+
+    // A single semicolon stays part of the atom.
+    var single = try parse(testing.allocator, "(a;b;;c\n)");
+    defer single.deinit();
+    try testing.expectEqual(@as(usize, 2), single.nodes.len);
+    try expectAtom(&single, 0, "a;b");
+    try expectList(&single, 1, &[_]u32{0});
+}
+
+test "comment forms from comments.wast" {
+    const src =
+        \\;;)
+        \\;;;)
+        \\;; ;)
+        \\;; (;
+        \\(;;)
+        \\(;comment;)
+        \\(;;comment;)
+        \\(;;;comment;)
+        \\(;(((((((((( ;)
+        \\(;)))))))))));)
+        \\(;comment";)
+        \\(;comment""";)
+        \\(;comment;;comment;)
+        \\(;comment(;nested;)comment;)
+        \\(;comment;)((;comment;)
+        \\(;comment;)module(;comment;)
+        \\(;comment;))(;comment;)
+    ;
+    var tree = try parse(testing.allocator, src);
+    defer tree.deinit();
+
+    // The comment forms produce no roots of their own. The tail
+    // `(;comment;)((;comment;)` .. `(;comment;))` is one list containing the
+    // atom `module`, i.e. the module form written across three lines.
+    try testing.expectEqual(@as(usize, 2), tree.nodes.len);
+    try testing.expectEqual(@as(usize, 1), tree.roots.len);
+    const root = tree.roots[0];
+    try testing.expectEqualStrings("module", tree.head(root).?);
+    const kids = tree.node(root).kind.list;
+    try testing.expectEqual(@as(usize, 1), kids.len);
+    try expectAtom(&tree, kids[0], "module");
+    try checkInvariants(&tree, src);
+}
+
+test "unicode escape underscores separate hex digits" {
+    const src = "\"\\u{1_F600}\" \"\\u{41}\" \"\\u{0_0_41}\"";
+    var tree = try parse(testing.allocator, src);
+    defer tree.deinit();
+
+    try testing.expectEqual(@as(usize, 3), tree.roots.len);
+    try expectString(&tree, tree.roots[0], "\xf0\x9f\x98\x80");
+    try expectString(&tree, tree.roots[1], "A");
+    try expectString(&tree, tree.roots[2], "A");
     try checkInvariants(&tree, src);
 }
 
@@ -777,6 +866,10 @@ test "malformed: invalid escape" {
         "\"\\u{41\"",
         "\"\\u{-1}\"",
         "\"\\u{ 41}\"",
+        "\"\\u{_41}\"",
+        "\"\\u{41_}\"",
+        "\"\\u{1__2}\"",
+        "\"\\u{1_}\"",
     };
     for (cases) |src| {
         try testing.expectError(error.InvalidEscape, parse(testing.allocator, src));

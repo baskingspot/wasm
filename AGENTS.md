@@ -6,12 +6,12 @@ Working notes for AI coding agents in baskingspot/wasm.
 
 WebAssembly in Zig: a core validator and interpreter, and a WASI preview1 host. It is incubating: unstable, with no promises about its API.
 
-The repository is a scaffold. `docs/slop/design.md` holds the scope, the layers, and the open decisions. `docs/slop/recon.md` records the facts checked before the kickoff. Read both before changing the shape.
+The runtime is implemented. `docs/slop/design.md` holds the scope and the cut, `docs/slop/architecture.md` is the internal contract for the decoder, validator, instance, interpreter, embedding surface, WASI host, and WAST runner, and `docs/slop/recon.md` records the facts checked before the kickoff. Read them before changing the shape.
 
 ## Sources of truth
 
 - WebAssembly Core Specification 2.0 (`https://webassembly.github.io/spec/core/`) is the format and semantics authority. `docs/slop/design.md` holds the in-scope feature list and the cut list.
-- `WebAssembly/testsuite` mirrors the core spec tests and the proposal tests. Do not edit vendored tests. Record every skipped case in `docs/slop/`.
+- `WebAssembly/testsuite` mirrors the core spec tests and the proposal tests and is vendored at `test/testsuite/`. Do not edit vendored tests. Record every skipped case in `docs/slop/wast-skip.txt` and keep the summary in `docs/slop/wast-scope.md`.
 - Zig's `std/os/wasi.zig` is the guest-side preview1 list: 45 functions under `wasi_snapshot_preview1`.
 - The import module name is `wasi_snapshot_preview1`. WASI 0.2 components, wasm GC, SIMD, threads, and Emscripten are out of scope for v1.
 
@@ -21,9 +21,17 @@ The repository is a scaffold. `docs/slop/design.md` holds the scope, the layers,
 
 ## Environment
 
-Zig 0.17, the current stable. The flake is the tool contract, from `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig, `ziglint`, and the base tools. Nothing comes from the system PATH. The shell is already in it, so run commands directly. For another directory's dev shell, use `direnv exec <dir> <command>`. The justfile is the command interface: `just test`, `just lint`, `just ci`. Run `just fmt` before you commit.
+Zig 0.17.1 is the minimum, matching `minimum_zig_version` in `build.zig.zon`, and the only supported version. The flake is the tool contract, from `baskingspot/nix`: direnv loads the dev shell from `.envrc`, which provides Zig, `ziglint`, `wasm-tools`, and the base tools. Nothing comes from the system PATH. The shell is already in it, so run commands directly. For another directory's dev shell, use `direnv exec <dir> <command>`. The justfile is the command interface: `just test`, `just wast`, `just acceptance`, `just bench`, `just fuzz`, `just lint`, and `just ci` (test, wast, acceptance, lint). Run `just fmt` before you commit.
 
 `build.zig.zon`'s `minimum_zig_version` names the release line, and the flake follows it with `zig.fromBuildZon`. A repo that must also build on the previous release imports that version too, gives it its own shell, and runs the suite there. Say which versions this repo supports here, in this paragraph, so there is one place to look.
+
+## Layout
+
+- Unit tests are colocated in `src/` and run with `just test`.
+- `test/testsuite/` is the vendored WebAssembly testsuite; do not edit it. `test/wast/` is the WAST runner behind `just wast`. It reads the skip list in `docs/slop/wast-skip.txt` (summary in `docs/slop/wast-scope.md`) and assembles text modules with `wasm-tools` from the dev shell.
+- `test/acceptance/` builds Zig `wasm32-wasi` and `wasm32-freestanding` guests and runs them under `wasm` and `wasm-wasi` (`just acceptance`).
+- `test/fuzz/` mutates seed modules through decode, validate, spawn, and call (`just fuzz`).
+- `bench/` holds the interpreter benchmarks (`just bench`); `bench/README.md` describes the method and `docs/slop/results/` holds recorded runs.
 
 ## Rules
 

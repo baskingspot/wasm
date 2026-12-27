@@ -4,3 +4,12 @@ All notable changes to wasm are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
+
+### Added
+
+- `wasm.Module.compile`, `wasm.Instance.spawn`, and `wasm.Instance.call` compile, link, and call a wasm module, with `Value`, `Results`, `Call`, `Imports`, `Diagnostics`, and the named `CompileError`, `SpawnError`, `CallError`, and `Trap` sets.
+- The core decoder, validator, and interpreter cover WebAssembly core 2.0 and the sign-extension, nontrapping float-to-int, multi-value, mutable-globals, extended-const, bulk-memory, funcref reference-types, and `call_indirect` overlong proposals.
+- `wasm.Limits` caps fuel, memory pages (`max_pages`), call depth, stack slots (`max_values`), and table elements (`max_table_elements`), with deterministic behavior at every cap.
+- `wasm-wasi` provides WASI preview1 through `Capabilities` and `Preview1`, with `Capabilities.initIo` and `bindIo` for `std.Io` and deterministic PRNG and clock defaults.
+- `just wast` runs the WAST conformance suite over the vendored spec testsuite, and `just acceptance` runs Zig `wasm32-wasi` and `wasm32-freestanding` guests under `wasm` and `wasm-wasi`.
+- `just bench` runs the interpreter benchmarks and `just fuzz` mutates seed modules through decode, validate, spawn, and call.

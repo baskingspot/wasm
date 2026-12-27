@@ -1,9 +1,14 @@
 # Design
 
-Status: scaffold, settled with Matt on 2026-12-26. No runtime is implemented.
-This file is the scope contract: the goal, the cut, the layers, and the shape
-of the API. [recon.md](recon.md) records the facts and commands behind it.
-Read both before changing the shape.
+Status: implemented, settled with Matt on 2026-12-26. The scope below is
+unchanged; the internal contract lives in
+[architecture.md](architecture.md). This file is the scope contract: the goal,
+the cut, the layers, and the shape of the API. [recon.md](recon.md) records
+the facts and commands behind it. Read both before changing the shape.
+
+The decoder, validator, instance, interpreter, embedding surface, WASI preview1
+host, WAST runner, acceptance guests, fuzz harness, and benchmarks are in the
+repository.
 
 ## Goal
 
@@ -172,15 +177,31 @@ const host = wasi.Preview1.init(&caps);
 - Fuzz the decoder, validator, and interpreter. Arbitrary bytes are an error
   or a trap, never a panic.
 
-## Open decisions
+## Settled decisions
 
-The implementation settles these. Record the choice here when it is made.
+The implementation settled these. [architecture.md](architecture.md) holds
+the full contract.
 
-- Public names: `Module`, `Instance`, `Limits`, `Imports`, `Call`, and the
-  error names.
-- Stack representation and NaN handling.
-- Typed host imports: a per-import signature table or comptime shims.
-- Fuel granularity: per instruction or per basic block, with measured
-  overhead.
-- Whether the `std.Io` convenience for `wasm-wasi` ships in v1 or after.
-- Name section parsing for trap backtraces.
+- Public names: `Module`, `Instance`, `Limits`, `Imports`, `Call`, `Value`,
+  `Results`, `Diagnostics`, and the named error sets (`DecodeError`,
+  `ValidateError`, `LinkError`, `CallError`, `Trap`).
+- Stack: one shared untyped `[]u64` slot stack per instance. Frames carry their
+  owning instance, so cross-instance calls run on the caller's stack. Funcref
+  entries encode an owned handle through `src/Funcref.zig`, which lets a table
+  be shared between instances.
+- NaN: every NaN-producing float operation returns canonical NaN. `abs`,
+  `neg`, and `copysign` preserve payload bits; constants, loads, stores,
+  locals, and globals keep raw bits.
+- Host imports: runtime-typed `HostFn(*Call)` with the import's `FuncType` and
+  `Value`. No comptime shims.
+- Fuel: per instruction. `bench/README.md` and
+  [results/bench-20261226.md](results/bench-20261226.md) record the measurement;
+  switch to per-block counting only if interpreter overhead exceeds 10%.
+- `std.Io` convenience ships in v1 as `Capabilities.initIo` and
+  `Capabilities.bindIo`.
+- Name section: the function-name subsection is parsed at compile and exposed
+  through `Module.functionName`; trap info stays function index and byte
+  offset.
+- Conformance: the official testsuite is vendored at `test/testsuite/`;
+  recorded skips are in [wast-skip.txt](wast-skip.txt), and the scope summary
+  is in [wast-scope.md](wast-scope.md). Run `just wast`.
