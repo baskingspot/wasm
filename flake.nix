@@ -32,8 +32,11 @@
               config.devShells.zig
             ];
 
-            # Project-specific tools.
-            packages = with pkgs; [ ];
+            # Project-specific tools. wasm-tools assembles the text modules
+            # the WAST runner executes.
+            packages = with pkgs; [
+              wasm-tools
+            ];
           };
         };
     };

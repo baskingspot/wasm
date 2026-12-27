@@ -36,4 +36,157 @@ pub fn build(b: *std.Build) void {
     const run_wasi_tests = b.addRunArtifact(wasi_tests);
     run_wasi_tests.addPassthruArgs();
     test_step.dependOn(&run_wasi_tests.step);
+
+    // The WAST runner reads the spec files from the repository root and takes
+    // paths as passthrough arguments.
+    const wast_step = b.step("wast", "Run the WebAssembly spec testsuite through the WAST runner");
+    const wast_exe = b.addExecutable(.{
+        .name = "wast",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/wast/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wasm", .module = mod }},
+        }),
+    });
+    const run_wast = b.addRunArtifact(wast_exe);
+    run_wast.setCwd(b.path("."));
+    run_wast.addPassthruArgs();
+    wast_step.dependOn(&run_wast.step);
+
+    // The acceptance build cross-compiles Zig guests to wasm32-wasi and
+    // wasm32-freestanding, builds the same WASI programs natively, and runs the
+    // wasm artifacts under `wasm` plus `wasm-wasi` through `run_wasm`. None of
+    // these artifacts are installed.
+    const acceptance_step = b.step(
+        "acceptance",
+        "Build the acceptance guests and run them under wasm and wasm-wasi",
+    );
+
+    // Zig's default CPU for wasm32 is lime1; naming it explicitly keeps the
+    // guest builds pinned if the toolchain default changes.
+    const wasm_cpu: std.Target.Query.CpuModel = .{ .explicit = &std.Target.wasm.cpu.lime1 };
+    const wasi_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .wasi,
+        .cpu_model = wasm_cpu,
+    });
+    const freestanding_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+        .cpu_model = wasm_cpu,
+    });
+
+    const hello_wasm = b.addExecutable(.{
+        .name = "hello",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/hello.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const args_env_file_wasm = b.addExecutable(.{
+        .name = "args_env_file",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/args_env_file.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const freestanding_wasm = b.addExecutable(.{
+        .name = "freestanding",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/freestanding.zig"),
+            .target = freestanding_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    // A plugin module has no entry point, and -rdynamic exports its symbols.
+    freestanding_wasm.entry = .disabled;
+    freestanding_wasm.rdynamic = true;
+
+    // Native builds of the WASI programs, for output comparison. They run on
+    // the host, so they always target the host.
+    const hello_native = b.addExecutable(.{
+        .name = "hello_native",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/hello.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const args_env_file_native = b.addExecutable(.{
+        .name = "args_env_file_native",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/args_env_file.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+
+    const run_wasm_exe = b.addExecutable(.{
+        .name = "run_wasm",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/run_wasm.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "wasm", .module = mod },
+                .{ .name = "wasm-wasi", .module = wasi },
+            },
+        }),
+    });
+
+    const check_exe = b.addExecutable(.{
+        .name = "check",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/check.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wasm", .module = mod }},
+        }),
+    });
+    const run_check = b.addRunArtifact(check_exe);
+    run_check.setCwd(b.path("."));
+    run_check.addFileArg(hello_native.getEmittedBin());
+    run_check.addFileArg(args_env_file_native.getEmittedBin());
+    run_check.addFileArg(hello_wasm.getEmittedBin());
+    run_check.addFileArg(args_env_file_wasm.getEmittedBin());
+    run_check.addFileArg(freestanding_wasm.getEmittedBin());
+    run_check.addFileArg(run_wasm_exe.getEmittedBin());
+    acceptance_step.dependOn(&run_check.step);
+
+    // The benchmarks are always ReleaseFast, whatever -Doptimize says.
+    const bench_step = b.step("bench", "Run the interpreter benchmarks (ReleaseFast)");
+    const bench_exe = b.addExecutable(.{
+        .name = "bench",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/main.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "wasm", .module = mod }},
+        }),
+    });
+    const run_bench = b.addRunArtifact(bench_exe);
+    run_bench.setCwd(b.path("."));
+    run_bench.addPassthruArgs();
+    bench_step.dependOn(&run_bench.step);
+
+    // The fuzz entry point mutates seed modules through decode, validate,
+    // spawn, and call. It runs with the standard optimize option (Debug by
+    // default) so the safety checks are on.
+    const fuzz_step = b.step("fuzz", "Fuzz the decoder, validator, and interpreter");
+    const fuzz_exe = b.addExecutable(.{
+        .name = "fuzz",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/fuzz/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "wasm", .module = mod }},
+        }),
+    });
+    const run_fuzz = b.addRunArtifact(fuzz_exe);
+    run_fuzz.setCwd(b.path("."));
+    run_fuzz.addPassthruArgs();
+    fuzz_step.dependOn(&run_fuzz.step);
 }
