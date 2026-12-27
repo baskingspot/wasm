@@ -12,6 +12,7 @@ const Allocator = mem.Allocator;
 const testing = std.testing;
 
 const Call = @import("Call.zig");
+const Funcref = @import("Funcref.zig");
 const Global = @import("Global.zig");
 const Import = @import("Import.zig");
 const HostFn = Import.HostFn;
@@ -82,15 +83,140 @@ pub const HostBinding = struct {
     type_index: u32,
 };
 
+/// Import of a function exported by another instance. Resolution follows
+/// `.foreign` chains to the ultimate host binding or wasm function.
+pub const Foreign = struct {
+    core: *Core,
+    func_index: u32,
+};
+
 pub const FuncEntry = union(enum) {
     host: HostBinding,
     /// Index into `ValidatedModule.funcs`.
     wasm: u32,
+    foreign: Foreign,
 };
 
-/// Active call frame. `func` is an instance function index; `base` is the
-/// frame's slot 0 and `local_count` covers params and declared locals.
+/// Result of resolving a function index through any `.foreign` imports.
+pub const Resolved = union(enum) {
+    host: HostResolved,
+    wasm: WasmResolved,
+};
+
+pub const HostResolved = struct {
+    core: *Core,
+    binding: HostBinding,
+    func_type: FuncType,
+};
+
+pub const WasmResolved = struct {
+    core: *Core,
+    func_index: u32,
+    validated_index: u32,
+    func_type: FuncType,
+};
+
+/// Stable per-instance link state shared with owned funcref handles.
+///
+/// `Instance` values are returned and stored by value, so their address moves.
+/// Owned handles point at this heap block instead, which stays put for the
+/// lifetime of the instance. The resource fields mirror the owning `Instance`
+/// and are fixed after `spawn`; the buffers they reference are shared.
+pub const Core = struct {
+    module: *const Module,
+    memory_ptr: ?*Memory,
+    tables: []*Table,
+    globals: []*Global,
+    funcs: []FuncEntry,
+    funcrefs: []Funcref.Obj,
+    data_dropped: []bool,
+    elem_dropped: []bool,
+    /// Set once an owned handle to this instance has been handed out. If
+    /// spawning then fails, the instance stays alive because a shared table
+    /// may still reference that handle.
+    escaped: bool = false,
+
+    /// Resolves a function index through any `.foreign` imports to the
+    /// ultimate host binding or wasm function. Chains are acyclic by
+    /// construction; the iteration cap keeps a corrupt chain from looping.
+    pub fn resolveFunc(start_core: *Core, start_index: u32) ?Resolved {
+        const max_chain: usize = 1024;
+        var core = start_core;
+        var index = start_index;
+        var steps: usize = 0;
+        while (steps < max_chain) : (steps += 1) {
+            if (index >= core.funcs.len) return null;
+            if (index >= core.module.validated.func_types.len) return null;
+            const ftype = core.module.validated.func_types[index];
+            switch (core.funcs[index]) {
+                .host => |binding| return .{ .host = .{
+                    .core = core,
+                    .binding = binding,
+                    .func_type = ftype,
+                } },
+                .wasm => |validated_index| {
+                    if (validated_index >= core.module.validated.funcs.len) return null;
+                    return .{ .wasm = .{
+                        .core = core,
+                        .func_index = index,
+                        .validated_index = validated_index,
+                        .func_type = ftype,
+                    } };
+                },
+                .foreign => |foreign| {
+                    core = foreign.core;
+                    index = foreign.func_index;
+                },
+            }
+        }
+        return null;
+    }
+
+    /// Owned handle for `index` in this instance's function index space.
+    pub fn funcRefHandle(self: *Core, index: u32) ?u64 {
+        if (index >= self.funcrefs.len) return null;
+        self.escaped = true;
+        return Funcref.owned(&self.funcrefs[index]);
+    }
+
+    /// Encodes a `Value` into a stack/table slot owned by this instance.
+    /// Funcref indices become owned handles; out-of-range indices fail.
+    pub fn valueToSlot(self: *Core, value: Value) error{TypeMismatch}!u64 {
+        return switch (value) {
+            .funcref => |ref| if (ref) |index|
+                self.funcRefHandle(index) orelse error.TypeMismatch
+            else
+                0,
+            else => value.encode(),
+        };
+    }
+
+    /// Decodes a stack/table slot of `valtype` into a `Value`. Funcref handles
+    /// resolve to their function index.
+    pub fn slotToValue(_: *const Core, valtype: Valtype, slot: u64) Value {
+        return switch (valtype) {
+            .funcref => .{ .funcref = Funcref.index(slot) },
+            else => valtype.decode(slot),
+        };
+    }
+
+    /// Evaluates an element-segment initializer to a table slot: null is 0,
+    /// `func` is an owned handle in this instance, and `global_get` copies the
+    /// global's existing handle.
+    pub fn elemSlot(self: *Core, expr: ElemExpr) u64 {
+        return switch (expr) {
+            .null_ref => 0,
+            .func => |func_index| self.funcRefHandle(func_index) orelse unreachable,
+            .global_get => |global_index| self.globals[global_index].getSlot(),
+        };
+    }
+};
+
+/// Active call frame. `inst` is the owning instance's stable core; `func` is
+/// its function index, `base` is the frame's slot 0 on the root stack, and
+/// `local_count` covers params and declared locals.
 pub const Frame = struct {
+    inst: *Core,
     func: u32,
     pc: u32,
     base: u32,
@@ -113,22 +239,240 @@ fp: u32,
 fuel_remaining: u64,
 trap_info: TrapInfo,
 exit_code: ?u32,
+core: *Core,
+funcrefs: []Funcref.Obj,
+
+/// Allocations owned by an in-progress `spawn`. On error `cleanupSpawnFailure`
+/// either frees them or transfers them to a zombie attached to an imported
+/// table that received an owned handle.
+const SpawnState = struct {
+    gpa: Allocator,
+    raw: *const RawModule,
+    module: *const Module,
+    limits: Limits,
+    funcs: ?[]FuncEntry = null,
+    tables: ?[]*Table = null,
+    globals: ?[]*Global = null,
+    funcrefs: ?[]Funcref.Obj = null,
+    core: ?*Core = null,
+    data_dropped: ?[]bool = null,
+    elem_dropped: ?[]bool = null,
+    values: ?[]u64 = null,
+    frames: ?[]Frame = null,
+    globals_ready: bool = false,
+    memory_owned: ?*Memory = null,
+    tables_ready: bool = false,
+};
+
+/// Failed instance kept alive by the shared table(s) that received its
+/// handles. `refs` counts attached tables; the last release destroys it.
+const Zombie = struct {
+    gpa: Allocator,
+    module: *Module,
+    inst: Instance,
+    refs: usize,
+};
+
+fn destroyZombieCb(context: *anyopaque) void {
+    const zombie: *Zombie = @ptrCast(@alignCast(context));
+    zombie.refs -= 1;
+    if (zombie.refs > 0) return;
+    destroyZombie(zombie);
+}
+
+fn destroyZombie(zombie: *Zombie) void {
+    const gpa = zombie.gpa;
+    const inst = &zombie.inst;
+    const raw = &zombie.module.raw;
+
+    const gstart: usize = @intCast(importCount(raw, .global));
+    for (0..raw.globals.len) |i| gpa.destroy(inst.globals[gstart + i]);
+    if (raw.memories.len > 0) {
+        if (inst.memory_ptr) |linear| {
+            linear.deinit();
+            gpa.destroy(linear);
+        }
+    }
+    const tstart: usize = @intCast(importCount(raw, .table));
+    for (0..raw.tables.len) |i| {
+        const table = inst.tables[tstart + i];
+        table.deinit();
+        gpa.destroy(table);
+    }
+    gpa.free(inst.funcs);
+    gpa.free(inst.tables);
+    gpa.free(inst.globals);
+    gpa.free(inst.data_dropped);
+    gpa.free(inst.elem_dropped);
+    gpa.free(inst.funcrefs);
+    gpa.destroy(inst.core);
+    zombie.module.deinit();
+    gpa.destroy(zombie.module);
+    gpa.destroy(zombie);
+}
+
+fn tableHoldsHandleTo(table: *const Table, core: *Core) bool {
+    const context: *anyopaque = @ptrCast(core);
+    for (table.entries) |handle| {
+        if (Funcref.obj(handle)) |object| {
+            if (object.instance == context) return true;
+        }
+    }
+    return false;
+}
+
+/// Transfers a failed spawn's resources to a zombie attached to each imported
+/// table holding one of its owned handles. Returns false when no imported
+/// table references the core, in which case the caller frees normally.
+fn retainFailedInstance(state: *const SpawnState, inst: *Instance) bool {
+    const gpa = state.gpa;
+    const core = state.core orelse return false;
+    const tables = state.tables orelse return false;
+    const raw = state.raw;
+    const import_tables: usize = @intCast(importCount(raw, .table));
+
+    var targets: usize = 0;
+    var i: usize = 0;
+    while (i < import_tables) : (i += 1) {
+        const table = tables[i];
+        if (!tableHoldsHandleTo(table, core)) continue;
+        var duplicate = false;
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            if (tables[j] == table) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) targets += 1;
+    }
+    if (targets == 0) return false;
+
+    const owned_module = gpa.create(Module) catch return false;
+    owned_module.* = Module.compile(gpa, state.module.bytes, .{}) catch {
+        gpa.destroy(owned_module);
+        return false;
+    };
+    const zombie = gpa.create(Zombie) catch {
+        owned_module.deinit();
+        gpa.destroy(owned_module);
+        return false;
+    };
+    zombie.* = .{
+        .gpa = gpa,
+        .module = owned_module,
+        .inst = inst.*,
+        .refs = targets,
+    };
+    zombie.inst.module = owned_module;
+    zombie.inst.values = &.{};
+    zombie.inst.frames = &.{};
+    core.module = owned_module;
+
+    i = 0;
+    while (i < import_tables) : (i += 1) {
+        const table = tables[i];
+        if (!tableHoldsHandleTo(table, core)) continue;
+        var duplicate = false;
+        var j: usize = 0;
+        while (j < i) : (j += 1) {
+            if (tables[j] == table) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        const attached: bool = blk: {
+            table.retain(@ptrCast(zombie), &destroyZombieCb) catch break :blk false;
+            break :blk true;
+        };
+        // On allocation failure the reference is not attached, so count it
+        // anyway; the zombie stays alive longer instead of dangling.
+        if (!attached) zombie.refs += 1;
+    }
+    return true;
+}
+
+fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
+    const gpa = state.gpa;
+    const raw = state.raw;
+    // Execution stacks are only used by the root instance; retained zombies
+    // resolve resources through their Core, so free these buffers either way.
+    if (state.frames) |buf| gpa.free(buf);
+    if (state.values) |buf| gpa.free(buf);
+    if (state.core) |core| {
+        if (core.escaped and retainFailedInstance(state, inst)) return;
+    }
+
+    if (state.elem_dropped) |buf| gpa.free(buf);
+    if (state.data_dropped) |buf| gpa.free(buf);
+    if (state.tables_ready) {
+        const start: usize = @intCast(importCount(raw, .table));
+        for (0..raw.tables.len) |i| {
+            const table = inst.tables[start + i];
+            table.deinit();
+            gpa.destroy(table);
+        }
+    }
+    if (state.memory_owned) |linear| {
+        linear.deinit();
+        gpa.destroy(linear);
+    }
+    if (state.globals_ready) {
+        const start: usize = @intCast(importCount(raw, .global));
+        for (0..raw.globals.len) |i| gpa.destroy(inst.globals[start + i]);
+    }
+    if (state.core) |core| gpa.destroy(core);
+    if (state.funcrefs) |buf| gpa.free(buf);
+    if (state.globals) |buf| gpa.free(buf);
+    if (state.tables) |buf| gpa.free(buf);
+    if (state.funcs) |buf| gpa.free(buf);
+}
 
 pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) SpawnError!Instance {
     const raw = &module.raw;
     const limits = options.limits;
     const diagnostics = options.diagnostics;
 
+    var state: SpawnState = .{
+        .gpa = gpa,
+        .raw = raw,
+        .module = module,
+        .limits = limits,
+    };
+    var inst: Instance = undefined;
+    errdefer cleanupSpawnFailure(&state, &inst);
+
     const funcs = try gpa.alloc(FuncEntry, totalFuncs(raw));
-    errdefer gpa.free(funcs);
+    state.funcs = funcs;
     fillDefinedFuncs(funcs, raw);
 
     const tables = try gpa.alloc(*Table, totalItems(raw, .table, raw.tables.len));
-    errdefer gpa.free(tables);
+    state.tables = tables;
     const globals = try gpa.alloc(*Global, totalItems(raw, .global, raw.globals.len));
-    errdefer gpa.free(globals);
+    state.globals = globals;
 
-    var inst: Instance = .{
+    const funcrefs = try gpa.alloc(Funcref.Obj, funcs.len);
+    state.funcrefs = funcrefs;
+
+    const core = try gpa.create(Core);
+    state.core = core;
+    core.* = .{
+        .module = module,
+        .memory_ptr = null,
+        .tables = tables,
+        .globals = globals,
+        .funcs = funcs,
+        .funcrefs = funcrefs,
+        .data_dropped = &.{},
+        .elem_dropped = &.{},
+        .escaped = false,
+    };
+    for (funcrefs, 0..) |*slot, i| {
+        slot.* = .{ .instance = @ptrCast(core), .func_index = @intCast(i) };
+    }
+
+    inst = .{
         .gpa = gpa,
         .module = module,
         .limits = limits,
@@ -145,36 +489,44 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .fuel_remaining = limits.fuel,
         .trap_info = .{},
         .exit_code = null,
+        .core = core,
+        .funcrefs = funcrefs,
     };
 
     try inst.linkImports(raw, options);
     try inst.initDefinedGlobals(raw);
-    errdefer inst.destroyDefinedGlobals();
+    state.globals_ready = true;
     try inst.initDefinedMemory(raw, limits, diagnostics);
-    errdefer inst.destroyDefinedMemory();
+    state.memory_owned = if (raw.memories.len > 0) inst.memory_ptr else null;
     try inst.initDefinedTables(raw, limits, diagnostics);
-    errdefer inst.destroyDefinedTables();
+    state.tables_ready = true;
 
     const data_dropped = try gpa.alloc(bool, raw.data.len);
-    errdefer gpa.free(data_dropped);
     @memset(data_dropped, false);
     inst.data_dropped = data_dropped;
+    state.data_dropped = data_dropped;
 
     const elem_dropped = try gpa.alloc(bool, raw.elements.len);
-    errdefer gpa.free(elem_dropped);
     @memset(elem_dropped, false);
     inst.elem_dropped = elem_dropped;
+    state.elem_dropped = elem_dropped;
+
+    // Resource fields are fixed from here on; publish them to the stable core
+    // before segments and the start function can hand out owned handles.
+    core.memory_ptr = inst.memory_ptr;
+    core.data_dropped = data_dropped;
+    core.elem_dropped = elem_dropped;
 
     try inst.initSegments(raw, diagnostics);
 
     const values_buf = try gpa.alloc(u64, limits.max_values);
-    errdefer gpa.free(values_buf);
     @memset(values_buf, 0);
     inst.values = values_buf;
+    state.values = values_buf;
 
     const frame_buf = try gpa.alloc(Frame, limits.max_call_depth);
-    errdefer gpa.free(frame_buf);
     inst.frames = frame_buf;
+    state.frames = frame_buf;
 
     if (raw.start) |start_index| {
         _ = inst.callFunc(start_index, &.{}) catch |err| switch (err) {
@@ -209,6 +561,8 @@ pub fn deinit(self: *Instance) void {
     gpa.free(self.elem_dropped);
     gpa.free(self.values);
     gpa.free(self.frames);
+    gpa.free(self.funcrefs);
+    gpa.destroy(self.core);
     self.* = undefined;
 }
 
@@ -254,7 +608,9 @@ pub fn callFunc(self: *Instance, func_index: u32, args: []const Value) CallError
         return error.OperandStackExhausted;
     }
 
-    for (args, 0..) |arg, i| self.values[i] = arg.encode();
+    for (args, 0..) |arg, i| {
+        self.values[i] = self.valueToSlot(arg) catch return error.ArgumentTypeMismatch;
+    }
     self.sp = @intCast(args.len);
 
     const results = self.callEntry(func_index, ftype) catch |err| {
@@ -309,29 +665,70 @@ pub fn fuel(self: *const Instance) u64 {
     return self.fuel_remaining;
 }
 
+/// Owned handle for function `index` in this instance, or null when out of
+/// range.
+pub fn funcRefHandle(self: *const Instance, index: u32) ?u64 {
+    return self.core.funcRefHandle(index);
+}
+
+/// Encodes a `Value` into a slot handled by this instance. Funcref indices
+/// become owned handles.
+pub fn valueToSlot(self: *const Instance, value: Value) error{TypeMismatch}!u64 {
+    return self.core.valueToSlot(value);
+}
+
+/// Decodes a stack/table slot of `valtype` into a `Value`.
+pub fn slotToValue(self: *const Instance, valtype: Valtype, slot: u64) Value {
+    return self.core.slotToValue(valtype, slot);
+}
+
 /// Performs a `call` instruction: the callee's arguments are the top slots
 /// already on the stack. Used by the interpreter.
 pub fn enterCall(self: *Instance, func_index: u32) Trap!void {
-    switch (self.funcs[func_index]) {
-        .host => |entry| {
-            const ftype = self.module.validated.func_types[func_index];
-            const param_count: u32 = @intCast(ftype.params.len);
-            return self.invokeHost(entry, ftype, self.sp - param_count);
+    return self.enterCallIn(self.core, func_index);
+}
+
+/// `call` for a target in `owner`'s function index space, executing on this
+/// instance's stack. Foreign imports resolve to their ultimate owner before
+/// dispatching.
+pub fn enterCallIn(self: *Instance, owner: *Core, func_index: u32) Trap!void {
+    const resolved = owner.resolveFunc(func_index) orelse return error.UndefinedElement;
+    return self.enterCallResolved(resolved);
+}
+
+/// Dispatches an already-resolved function: host bindings run immediately,
+/// wasm functions push a frame owned by the target instance's core.
+pub fn enterCallResolved(self: *Instance, resolved: Resolved) Trap!void {
+    switch (resolved) {
+        .host => |h| {
+            const param_count: u32 = @intCast(h.func_type.params.len);
+            return self.invokeHostIn(h.core, h.binding, h.func_type, self.sp - param_count);
         },
-        .wasm => return self.pushWasmFrame(func_index),
+        .wasm => |w| return self.pushResolvedWasmFrame(w),
     }
 }
 
 /// Pushes a frame for `func_index`. Arguments are the top `param_count` slots
 /// already on the stack; declared locals are zero-filled.
 pub fn pushWasmFrame(self: *Instance, func_index: u32) Trap!void {
-    const validated = &self.module.validated;
-    const fn_index = switch (self.funcs[func_index]) {
-        .wasm => |index| index,
+    return self.pushWasmFrameIn(self.core, func_index);
+}
+
+/// Pushes a frame for `func_index` in `owner`'s index space onto this
+/// instance's shared stack.
+pub fn pushWasmFrameIn(self: *Instance, owner: *Core, func_index: u32) Trap!void {
+    const resolved = owner.resolveFunc(func_index) orelse return error.UndefinedElement;
+    return switch (resolved) {
+        .wasm => |w| self.pushResolvedWasmFrame(w),
         .host => unreachable,
     };
-    const vfn = &validated.funcs[fn_index];
-    const param_count: u32 = @intCast(validated.func_types[func_index].params.len);
+}
+
+fn pushResolvedWasmFrame(self: *Instance, resolved: WasmResolved) Trap!void {
+    const owner = resolved.core;
+    const validated = &owner.module.validated;
+    const vfn = &validated.funcs[resolved.validated_index];
+    const param_count: u32 = @intCast(resolved.func_type.params.len);
     const base = self.sp - param_count;
     const depth: usize = self.fp;
     if (depth >= self.frames.len) return error.CallDepthExhausted;
@@ -343,7 +740,8 @@ pub fn pushWasmFrame(self: *Instance, func_index: u32) Trap!void {
     if (local_end > self.sp) @memset(self.values[self.sp..local_end], 0);
     self.sp = local_end;
     self.frames[depth] = .{
-        .func = func_index,
+        .inst = owner,
+        .func = resolved.func_index,
         .pc = 0,
         .base = base,
         .local_count = vfn.local_count,
@@ -355,11 +753,23 @@ pub fn pushWasmFrame(self: *Instance, func_index: u32) Trap!void {
 /// `values[base..base+param_count)` and results are written back at `base`.
 /// A `requestExit` unwinds the instance and sets `exit_code`.
 pub fn invokeHost(self: *Instance, entry: HostBinding, ftype: FuncType, base: u32) Trap!void {
-    const arg_values = self.decodeArgs(ftype, base);
+    return self.invokeHostIn(self.core, entry, ftype, base);
+}
+
+/// Host call for a binding in `owner`, using `owner`'s memory and this
+/// instance's stack and exit slot.
+pub fn invokeHostIn(
+    self: *Instance,
+    owner: *Core,
+    entry: HostBinding,
+    ftype: FuncType,
+    base: u32,
+) Trap!void {
+    const arg_values = self.decodeArgs(owner, ftype, base);
     var view: Call = .init(
         &ftype,
         arg_values[0..ftype.params.len],
-        self.memory_ptr,
+        owner.memory_ptr,
         entry.context,
         &self.exit_code,
     );
@@ -370,30 +780,27 @@ pub fn invokeHost(self: *Instance, entry: HostBinding, ftype: FuncType, base: u3
     }
     const result_values = view.results();
     for (result_values, 0..) |value, i| {
-        self.values[@as(usize, base) + i] = value.encode();
+        self.values[@as(usize, base) + i] =
+            owner.valueToSlot(value) catch return error.HostTrap;
     }
     self.sp = base + @as(u32, @intCast(result_values.len));
 }
 
-/// Evaluates an element-segment initializer to an encoded table slot: 0 is
-/// null and `func_index + 1` otherwise. Shared with the interpreter for
-/// `table.init`.
-pub fn elemSlot(self: *const Instance, expr: ElemExpr) FuncRef {
-    return switch (expr) {
-        .null_ref => 0,
-        .func => |func_index| func_index + 1,
-        .global_get => |global_index| @truncate(self.globals[global_index].slot),
-    };
+/// Evaluates an element-segment initializer to a table handle owned by this
+/// instance. Shared with the interpreter for `table.init`.
+pub fn elemSlot(self: *const Instance, expr: ElemExpr) u64 {
+    return self.core.elemSlot(expr);
 }
 
 fn callEntry(self: *Instance, func_index: u32, ftype: FuncType) CallError!Results {
-    switch (self.funcs[func_index]) {
-        .host => |entry| {
-            try self.invokeTopLevelHost(entry, ftype);
+    const resolved = self.core.resolveFunc(func_index) orelse return error.UnknownExport;
+    switch (resolved) {
+        .host => |h| {
+            try self.invokeTopLevelHost(h);
             if (self.exit_code != null) return error.Exit;
         },
-        .wasm => {
-            try self.pushWasmFrame(func_index);
+        .wasm => |w| {
+            try self.pushResolvedWasmFrame(w);
             try Interpreter.run(self);
             if (self.exit_code != null) return error.Exit;
         },
@@ -401,27 +808,36 @@ fn callEntry(self: *Instance, func_index: u32, ftype: FuncType) CallError!Result
     return self.collectResults(ftype.results);
 }
 
-fn invokeTopLevelHost(self: *Instance, entry: HostBinding, ftype: FuncType) Trap!void {
-    const arg_values = self.decodeArgs(ftype, 0);
+fn invokeTopLevelHost(self: *Instance, resolved: HostResolved) Trap!void {
+    const ftype = resolved.func_type;
+    const owner = resolved.core;
+    const arg_values = self.decodeArgs(owner, ftype, 0);
     var view: Call = .init(
         &ftype,
         arg_values[0..ftype.params.len],
-        self.memory_ptr,
-        entry.context,
+        owner.memory_ptr,
+        resolved.binding.context,
         &self.exit_code,
     );
-    try entry.function(&view);
+    try resolved.binding.function(&view);
     if (self.exit_code != null) return;
     const result_values = view.results();
-    for (result_values, 0..) |value, i| self.values[i] = value.encode();
+    for (result_values, 0..) |value, i| {
+        self.values[i] = owner.valueToSlot(value) catch return error.HostTrap;
+    }
 }
 
 /// Decodes `ftype.params.len` argument slots starting at `start` into typed
-/// values for a host call view.
-fn decodeArgs(self: *const Instance, ftype: FuncType, start: usize) [max_results]Value {
+/// values for a host call view, resolving handles through `owner`.
+fn decodeArgs(
+    self: *const Instance,
+    owner: *const Core,
+    ftype: FuncType,
+    start: usize,
+) [max_results]Value {
     var decoded: [max_results]Value = undefined;
     for (ftype.params, 0..) |valtype, i| {
-        decoded[i] = valtype.decode(self.values[start + i]);
+        decoded[i] = owner.slotToValue(valtype, self.values[start + i]);
     }
     return decoded;
 }
@@ -429,7 +845,7 @@ fn decodeArgs(self: *const Instance, ftype: FuncType, start: usize) [max_results
 fn collectResults(self: *const Instance, result_types: []const Valtype) Results {
     var results: Results = .{ .len = @intCast(result_types.len) };
     for (result_types, 0..) |valtype, i| {
-        results.buf[i] = valtype.decode(self.values[i]);
+        results.buf[i] = self.slotToValue(valtype, self.values[i]);
     }
     return results;
 }
@@ -448,18 +864,40 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
         const binding = try findBinding(options.imports, entry, diagnostics);
         switch (entry.desc) {
             .func => |type_index| {
-                const function = binding.func orelse
-                    return linkFail(entry, diagnostics, error.ImportKindMismatch);
-                const ftype = raw.types[type_index];
-                if (ftype.params.len > max_results or ftype.results.len > max_results) {
-                    return linkFail(entry, diagnostics, error.ImportTypeMismatch);
+                if (binding.wasm_func) |wasm_func| {
+                    if (@intFromPtr(wasm_func.target) == 0) {
+                        return linkFail(entry, diagnostics, error.InvalidImportBinding);
+                    }
+                    const target: *Core = @ptrCast(@alignCast(wasm_func.target));
+                    if (wasm_func.func_index >= target.funcs.len or
+                        wasm_func.func_index >= target.module.validated.func_types.len)
+                    {
+                        return linkFail(entry, diagnostics, error.ImportTypeMismatch);
+                    }
+                    const declared = raw.types[type_index];
+                    const actual = target.module.validated.func_types[wasm_func.func_index];
+                    if (!actual.eql(declared)) {
+                        return linkFail(entry, diagnostics, error.ImportTypeMismatch);
+                    }
+                    self.funcs[func_i] = .{ .foreign = .{
+                        .core = target,
+                        .func_index = wasm_func.func_index,
+                    } };
+                    func_i += 1;
+                } else {
+                    const function = binding.func orelse
+                        return linkFail(entry, diagnostics, error.ImportKindMismatch);
+                    const ftype = raw.types[type_index];
+                    if (ftype.params.len > max_results or ftype.results.len > max_results) {
+                        return linkFail(entry, diagnostics, error.ImportTypeMismatch);
+                    }
+                    self.funcs[func_i] = .{ .host = .{
+                        .function = function,
+                        .context = binding.context,
+                        .type_index = type_index,
+                    } };
+                    func_i += 1;
                 }
-                self.funcs[func_i] = .{ .host = .{
-                    .function = function,
-                    .context = binding.context,
-                    .type_index = type_index,
-                } };
-                func_i += 1;
             },
             .global => |declared| {
                 const global = binding.global orelse
@@ -506,8 +944,13 @@ fn initDefinedGlobals(self: *Instance, raw: *const RawModule) SpawnError!void {
     for (defs, 0..) |def, i| {
         const slot = try self.evalConst(def.init);
         const global = try self.gpa.create(Global);
-        const value = def.type.valtype.decode(slot);
-        global.* = .init(def.type.valtype, mutabilityOf(def.type), value);
+        // Store the raw slot so owned funcref handles from `ref.func` and
+        // imported funcref globals survive initialization intact.
+        global.* = .{
+            .valtype = def.type.valtype,
+            .mutability = mutabilityOf(def.type),
+            .slot = slot,
+        };
         self.globals[start + i] = global;
         built += 1;
     }
@@ -636,7 +1079,7 @@ fn evalConst(self: *const Instance, ops: []const ConstOp) error{OutOfMemory}!u64
                 height += 1;
             },
             .global_get => |index| {
-                stack[height] = self.globals[index].slot;
+                stack[height] = self.globals[index].getSlot();
                 height += 1;
             },
             .ref_null => {
@@ -644,7 +1087,7 @@ fn evalConst(self: *const Instance, ops: []const ConstOp) error{OutOfMemory}!u64
                 height += 1;
             },
             .ref_func => |index| {
-                stack[height] = @as(u64, index) + 1;
+                stack[height] = self.funcRefHandle(index) orelse unreachable;
                 height += 1;
             },
             .i32_add, .i32_sub, .i32_mul => {
@@ -843,7 +1286,7 @@ fn toValue(arg: anytype) Value {
                 64 => .{ .i64 = @intCast(arg) },
                 else => @compileError("unsupported call argument type " ++ @typeName(T)),
             },
-            // FuncRef is u32; slots encode index+1 so null stays 0.
+            // FuncRef is u32; slots re-encode it as a relative handle.
             .unsigned => switch (info.bits) {
                 32 => .{ .funcref = @intCast(arg) },
                 else => @compileError("unsupported call argument type " ++ @typeName(T)),
@@ -1236,3 +1679,459 @@ fn noopHost(view: *Call) Trap!void {
 
 var dummy_global: Global = .init(.i32, .constant, .{ .i32 = 0 });
 var dummy_memory: Memory = undefined;
+
+// ---- Test-only wasm binary builder and cross-instance tests ----
+
+const TestWasm = struct {
+    gpa: Allocator,
+    list: std.ArrayList(u8) = .empty,
+
+    fn init(gpa: Allocator) TestWasm {
+        var w: TestWasm = .{ .gpa = gpa };
+        w.raw("\x00asm\x01\x00\x00\x00");
+        return w;
+    }
+
+    fn deinit(self: *TestWasm) void {
+        self.list.deinit(self.gpa);
+        self.* = undefined;
+    }
+
+    fn byte(self: *TestWasm, b: u8) void {
+        self.list.append(self.gpa, b) catch @panic("out of memory");
+    }
+
+    fn raw(self: *TestWasm, bytes: []const u8) void {
+        self.list.appendSlice(self.gpa, bytes) catch @panic("out of memory");
+    }
+
+    fn leb(self: *TestWasm, value: u32) void {
+        var remaining = value;
+        while (remaining >= 0x80) : (remaining >>= 7) {
+            self.byte(@as(u8, @truncate(remaining)) | 0x80);
+        }
+        self.byte(@truncate(remaining));
+    }
+
+    fn name(self: *TestWasm, text: []const u8) void {
+        self.leb(@intCast(text.len));
+        self.raw(text);
+    }
+
+    fn section(self: *TestWasm, id: u8, payload: []const u8) void {
+        self.byte(id);
+        self.leb(@intCast(payload.len));
+        self.raw(payload);
+    }
+
+    fn typeSection(self: *TestWasm, types: []const []const u8) void {
+        var p: TestWasm = .{ .gpa = self.gpa };
+        defer p.deinit();
+        p.leb(@intCast(types.len));
+        for (types) |t| p.raw(t);
+        self.section(1, p.list.items);
+    }
+
+    fn funcSection(self: *TestWasm, type_indices: []const u32) void {
+        var p: TestWasm = .{ .gpa = self.gpa };
+        defer p.deinit();
+        p.leb(@intCast(type_indices.len));
+        for (type_indices) |index| p.leb(index);
+        self.section(3, p.list.items);
+    }
+
+    fn exportSection(self: *TestWasm, exports: []const TestExport) void {
+        var p: TestWasm = .{ .gpa = self.gpa };
+        defer p.deinit();
+        p.leb(@intCast(exports.len));
+        for (exports) |entry| {
+            p.name(entry.name);
+            p.byte(entry.kind);
+            p.leb(entry.index);
+        }
+        self.section(7, p.list.items);
+    }
+
+    fn codeSection(self: *TestWasm, bodies: []const []const u8) void {
+        var p: TestWasm = .{ .gpa = self.gpa };
+        defer p.deinit();
+        p.leb(@intCast(bodies.len));
+        for (bodies) |body| {
+            p.leb(@intCast(body.len));
+            p.raw(body);
+        }
+        self.section(10, p.list.items);
+    }
+
+    fn tableImport(self: *TestWasm, module: []const u8, field: []const u8) void {
+        var p: TestWasm = .{ .gpa = self.gpa };
+        defer p.deinit();
+        p.leb(1);
+        p.name(module);
+        p.name(field);
+        p.byte(0x01);
+        p.byte(0x70);
+        p.byte(0x00);
+        p.leb(1);
+        self.section(2, p.list.items);
+    }
+
+    fn globalImport(self: *TestWasm, module: []const u8, field: []const u8) void {
+        var p: TestWasm = .{ .gpa = self.gpa };
+        defer p.deinit();
+        p.leb(1);
+        p.name(module);
+        p.name(field);
+        p.byte(0x03);
+        p.byte(0x70);
+        p.byte(0x00);
+        self.section(2, p.list.items);
+    }
+};
+
+const TestExport = struct { name: []const u8, kind: u8, index: u32 };
+
+/// B imports the shared table, initializes entry 0 with `f` (returns
+/// global 0x61 + memory[0] = 0xc3), and exports `store`, which writes `g`
+/// (returns 77) into entry 0 at run time.
+fn buildSharedTableWriter(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x00\x00" });
+    w.tableImport("env", "tab");
+    w.funcSection(&.{ 0, 0, 1 });
+    // memory 1, global i32 0x61
+    const memory_sec = [_]u8{ 0x01, 0x00, 0x01 };
+    w.section(5, &memory_sec);
+    // i32.const 0x61 in signed LEB128 is 0xe1 0x00.
+    const global_sec = [_]u8{ 0x01, 0x7f, 0x00, 0x41, 0xe1, 0x00, 0x0b };
+    w.section(6, &global_sec);
+    w.exportSection(&.{.{ .name = "store", .kind = 0, .index = 2 }});
+    // active elem at 0 with func 0; declarative elem marks func 1 declared.
+    const elem_sec = [_]u8{
+        0x02, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00,
+        0x03, 0x00, 0x01, 0x01,
+    };
+    w.section(9, &elem_sec);
+    const f_body = [_]u8{ 0, 0x23, 0, 0x41, 0, 0x2d, 0, 0, 0x6a, 0x0b };
+    // i32.const 77 in signed LEB128 is 0xcd 0x00.
+    const g_body = [_]u8{ 0, 0x41, 0xcd, 0x00, 0x0b };
+    const store_body = [_]u8{ 0, 0x41, 0, 0xd2, 1, 0x26, 0, 0x0b };
+    w.codeSection(&.{ &f_body, &g_body, &store_body });
+    const data_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 'b' };
+    w.section(11, &data_sec);
+}
+
+fn buildTableCaller(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x01\x7f\x01\x7f" });
+    w.tableImport("env", "tab");
+    w.funcSection(&.{1});
+    w.exportSection(&.{.{ .name = "call", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x20, 0, 0x11, 0, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+test "shared imported table: cross-instance call_indirect resolves owner and memory" {
+    const gpa = testing.allocator;
+    var table: Table = try .init(gpa, 1, 1);
+    defer table.deinit();
+
+    var writer_wire: TestWasm = undefined;
+    defer writer_wire.deinit();
+    buildSharedTableWriter(gpa, &writer_wire) catch unreachable;
+    // `wasmTypes` and friends append sections; rebuild using an ArrayList-style
+    // flow is not needed because each `t.* = ...init` starts fresh.
+    var module_b: Module = try .compile(gpa, writer_wire.list.items, .{});
+    defer module_b.deinit();
+    const b_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &b_imports });
+    defer b.deinit();
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    buildTableCaller(gpa, &caller_wire) catch unreachable;
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const a_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &a_imports });
+    defer a.deinit();
+
+    // B's active elem wrote an owned handle to B's function into the table.
+    const entry = try table.get(0);
+    try testing.expect(entry != 0);
+    try testing.expect(Funcref.obj(entry) != null);
+    try testing.expectEqual(@as(?u32, 0), Funcref.index(entry));
+
+    // A calls through the shared table: must run B's function with B's
+    // globals and memory, not A's function index space.
+    try testing.expectEqual(@as(i32, 0xc3), (try a.call("call", .{0})).single().i32);
+
+    // B's runtime store writes g (index 1) into the shared table; A's next
+    // call_indirect must invoke B's g.
+    _ = try b.call("store", .{});
+    try testing.expectEqual(@as(i32, 77), (try a.call("call", .{0})).single().i32);
+}
+
+/// B exports an immutable funcref global initialized with `ref.func $f`, where
+/// f returns 42.
+fn buildFuncrefGlobalProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.funcSection(&.{0});
+    const global_sec = [_]u8{ 0x01, 0x70, 0x00, 0xd2, 0x00, 0x0b };
+    w.section(6, &global_sec);
+    w.exportSection(&.{.{ .name = "g", .kind = 3, .index = 0 }});
+    const elem_sec = [_]u8{ 0x01, 0x03, 0x00, 0x01, 0x00 };
+    w.section(9, &elem_sec);
+    const body = [_]u8{ 0, 0x41, 42, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// A imports the funcref global, stores it in its own table, and calls it.
+fn buildFuncrefGlobalConsumer(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.globalImport("env", "g");
+    w.funcSection(&.{0});
+    const table_sec = [_]u8{ 0x01, 0x70, 0x00, 0x01 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{.{ .name = "call", .kind = 0, .index = 0 }});
+    const body = [_]u8{
+        0, 0x41, 0, 0x23, 0, 0x26, 0, 0x41, 0, 0x11, 0, 0, 0x0b,
+    };
+    w.codeSection(&.{&body});
+}
+
+test "shared imported funcref global carries owning instance identity" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    buildFuncrefGlobalProvider(gpa, &provider_wire) catch unreachable;
+    var module_b: Module = try .compile(gpa, provider_wire.list.items, .{});
+    defer module_b.deinit();
+    var b: Instance = try .spawn(gpa, &module_b, .{});
+    defer b.deinit();
+
+    // The host boundary decodes the owned handle to an index in B.
+    const global = b.exportGlobal("g").?;
+    try testing.expectEqual(@as(?FuncRef, 0), global.getValue().funcref);
+    try testing.expect(global.getSlot() != 0);
+
+    var consumer_wire: TestWasm = undefined;
+    defer consumer_wire.deinit();
+    buildFuncrefGlobalConsumer(gpa, &consumer_wire) catch unreachable;
+    var module_a: Module = try .compile(gpa, consumer_wire.list.items, .{});
+    defer module_a.deinit();
+    const a_imports = [_]Import{.{ .module = "env", .name = "g", .global = global }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &a_imports });
+    defer a.deinit();
+
+    try testing.expectEqual(@as(i32, 42), (try a.call("call", .{})).single().i32);
+}
+
+/// B imports a table and exports `invoke(i32) -> i32`, adding its own global
+/// (1) to an indirect call through the shared table.
+fn buildCallbackTarget(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x01\x7f\x01\x7f" });
+    w.tableImport("env", "tab");
+    w.funcSection(&.{1});
+    const global_sec = [_]u8{ 0x01, 0x7f, 0x00, 0x41, 0x01, 0x0b };
+    w.section(6, &global_sec);
+    w.exportSection(&.{.{ .name = "invoke", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x23, 0, 0x20, 0, 0x11, 0, 0, 0x6a, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// A imports B's `invoke` as a wasm function binding and the shared table,
+/// puts its own `g` in the table, and calls B; B calls back into A via the
+/// table.
+fn buildCallbackCaller(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x01\x7f\x01\x7f" });
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(2);
+    imports.name("B");
+    imports.name("invoke");
+    imports.byte(0x00);
+    imports.leb(1);
+    imports.name("env");
+    imports.name("tab");
+    imports.byte(0x01);
+    imports.byte(0x70);
+    imports.byte(0x00);
+    imports.leb(1);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{ 0, 1 });
+    w.exportSection(&.{.{ .name = "run", .kind = 0, .index = 2 }});
+    const elem_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x01 };
+    w.section(9, &elem_sec);
+    // i32.const 123 in signed LEB128 is 0xfb 0x00.
+    const g_body = [_]u8{ 0, 0x41, 0xfb, 0x00, 0x0b };
+    const run_body = [_]u8{ 0, 0x20, 0, 0x10, 0, 0x0b };
+    w.codeSection(&.{ &g_body, &run_body });
+}
+
+test "imported wasm function pushes frames across instances without reentry" {
+    const gpa = testing.allocator;
+    var table: Table = try .init(gpa, 1, 1);
+    defer table.deinit();
+
+    var target_wire: TestWasm = undefined;
+    defer target_wire.deinit();
+    buildCallbackTarget(gpa, &target_wire) catch unreachable;
+    var module_b: Module = try .compile(gpa, target_wire.list.items, .{});
+    defer module_b.deinit();
+    const b_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &b_imports });
+    defer b.deinit();
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    buildCallbackCaller(gpa, &caller_wire) catch unreachable;
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const a_imports = [_]Import{
+        .{
+            .module = "B",
+            .name = "invoke",
+            .wasm_func = .{ .target = @ptrCast(b.core), .func_index = 0 },
+        },
+        .{ .module = "env", .name = "tab", .table = &table },
+    };
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &a_imports });
+    defer a.deinit();
+
+    // A.run -> foreign B.invoke -> call_indirect through shared table ->
+    // A.g (123), plus B's global 1.
+    try testing.expectEqual(@as(i32, 124), (try a.call("run", .{0})).single().i32);
+}
+
+test "wasm_func import checks target bounds and type" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    buildFuncrefGlobalProvider(gpa, &provider_wire) catch unreachable;
+    var module_b: Module = try .compile(gpa, provider_wire.list.items, .{});
+    defer module_b.deinit();
+    var b: Instance = try .spawn(gpa, &module_b, .{});
+    defer b.deinit();
+
+    // Module importing one func of type (i32) -> i32 from "B" "f".
+    var importer_wire: TestWasm = undefined;
+    defer importer_wire.deinit();
+    importer_wire = .init(gpa);
+    importer_wire.typeSection(&.{"\x60\x01\x7f\x01\x7f"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("B");
+    imports.name("f");
+    imports.byte(0x00);
+    imports.leb(0);
+    importer_wire.section(2, imports.list.items);
+    var module_a: Module = try .compile(gpa, importer_wire.list.items, .{});
+    defer module_a.deinit();
+
+    // Type mismatch: B's function 0 is () -> i32.
+    const mismatch = [_]Import{.{
+        .module = "B",
+        .name = "f",
+        .wasm_func = .{ .target = @ptrCast(b.core), .func_index = 0 },
+    }};
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &module_a, .{ .imports = &mismatch }),
+    );
+
+    // Out-of-range function index.
+    const out_of_range = [_]Import{.{
+        .module = "B",
+        .name = "f",
+        .wasm_func = .{ .target = @ptrCast(b.core), .func_index = 9 },
+    }};
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &module_a, .{ .imports = &out_of_range }),
+    );
+}
+
+/// Failed module: writes `f` into an imported table, then traps during data
+/// segment initialization (zero-page memory, data at offset 1).
+fn buildFailedSpawnWriter(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{0});
+    const memory_sec = [_]u8{ 0x01, 0x00, 0x00 };
+    w.section(5, &memory_sec);
+    const elem_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00 };
+    w.section(9, &elem_sec);
+    const body = [_]u8{ 0, 0x41, 7, 0x0b };
+    w.codeSection(&.{&body});
+    const data_sec = [_]u8{ 0x01, 0x00, 0x41, 0x01, 0x0b, 0x01, 'd' };
+    w.section(11, &data_sec);
+}
+
+/// Same failed shape, but the table is defined by the module itself, so no
+/// handles escape and the failed spawn frees everything normally.
+fn buildFailedSpawnOwnTable(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.funcSection(&.{0});
+    const table_sec = [_]u8{ 0x01, 0x70, 0x00, 0x01 };
+    w.section(4, &table_sec);
+    const memory_sec = [_]u8{ 0x01, 0x00, 0x00 };
+    w.section(5, &memory_sec);
+    const elem_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00 };
+    w.section(9, &elem_sec);
+    const body = [_]u8{ 0, 0x41, 7, 0x0b };
+    w.codeSection(&.{&body});
+    const data_sec = [_]u8{ 0x01, 0x00, 0x41, 0x01, 0x0b, 0x01, 'd' };
+    w.section(11, &data_sec);
+}
+
+test "failed spawn retains instance on imported table and frees on table deinit" {
+    const gpa = testing.allocator;
+    var table: Table = try .init(gpa, 1, 1);
+    defer table.deinit();
+
+    var writer_wire: TestWasm = undefined;
+    defer writer_wire.deinit();
+    try buildFailedSpawnWriter(gpa, &writer_wire);
+    var module_b: Module = try .compile(gpa, writer_wire.list.items, .{});
+    defer module_b.deinit();
+    const b_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    try testing.expectError(
+        error.MemoryOutOfBounds,
+        Instance.spawn(gpa, &module_b, .{ .imports = &b_imports }),
+    );
+
+    // The table still holds the failed instance's function and it runs with
+    // that instance's module copy after the original module is gone.
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildTableCaller(gpa, &caller_wire);
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const a_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &a_imports });
+    defer a.deinit();
+
+    try testing.expectEqual(@as(i32, 7), (try a.call("call", .{0})).single().i32);
+    // `table.deinit` runs last and destroys the retained zombie.
+}
+
+test "failed spawn with only its own table frees normally" {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildFailedSpawnOwnTable(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+    try testing.expectError(
+        error.MemoryOutOfBounds,
+        Instance.spawn(gpa, &module, .{}),
+    );
+}

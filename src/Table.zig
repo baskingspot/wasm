@@ -1,8 +1,12 @@
-//! Funcref table. Entries are encoded refs in the owning instance's function
-//! index space: 0 is the null funcref, `func_index + 1` otherwise.
+//! Funcref table of opaque 64-bit handles. Entry 0 is the null funcref;
+//! non-zero entries are `Funcref.Handle` values owned by the instance whose
+//! function was stored.
 //!
-//! A table belongs to one instance at a time because entries encode that
-//! instance's function index space.
+//! A table can be shared between instances through imports: entries carry the
+//! owning instance inside owned handles, so any instance can `call_indirect`
+//! through them correctly. Embedders see only opaque handles: `get`, `set`,
+//! `fill`, and `grow` take and return `u64` handles, and table entries are not
+//! interchangeable with `Value.funcref` indices.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -10,14 +14,22 @@ const math = std.math;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
-const FuncRef = @import("Value.zig").FuncRef;
-
 pub const Table = @This();
 
 pub const Error = error{TableOutOfBounds};
 
-entries: []FuncRef,
+/// Owner-scoped object kept alive until the table is deinited. Used by a
+/// failed instantiation whose owned funcref handles escaped into a shared
+/// table: the zombie instance and its compiled module live here, and `deinit`
+/// invokes `destroy(context)` so the table's lifetime controls theirs.
+pub const Retained = struct {
+    context: *anyopaque,
+    destroy: *const fn (context: *anyopaque) void,
+};
+
+entries: []u64,
 max_elements: u32,
+retained: std.ArrayList(Retained) = .empty,
 gpa: Allocator,
 
 const Range = struct {
@@ -30,27 +42,44 @@ const Range = struct {
 pub fn init(gpa: Allocator, initial_size: u32, max_elements: u32) error{OutOfMemory}!Table {
     assert(initial_size <= max_elements);
     const len: usize = initial_size;
-    const entries = try gpa.alloc(FuncRef, len);
+    const entries = try gpa.alloc(u64, len);
     // Zero encodes the null funcref, so zero-initialization is valid.
     @memset(entries, 0);
-    return .{ .entries = entries, .max_elements = max_elements, .gpa = gpa };
+    return .{
+        .entries = entries,
+        .max_elements = max_elements,
+        .retained = .empty,
+        .gpa = gpa,
+    };
 }
 
 pub fn deinit(self: *Table) void {
+    for (self.retained.items) |item| item.destroy(item.context);
+    self.retained.deinit(self.gpa);
     self.gpa.free(self.entries);
     self.* = undefined;
+}
+
+/// Attaches an owner object to this table; `destroy` runs when the table is
+/// deinited. Used for instances retained after a failed spawn.
+pub fn retain(
+    self: *Table,
+    context: *anyopaque,
+    destroy: *const fn (context: *anyopaque) void,
+) error{OutOfMemory}!void {
+    try self.retained.append(self.gpa, .{ .context = context, .destroy = destroy });
 }
 
 pub fn size(self: *const Table) u32 {
     return @intCast(self.entries.len);
 }
 
-pub fn get(self: *const Table, i: u32) Error!FuncRef {
+pub fn get(self: *const Table, i: u32) Error!u64 {
     const range = self.checkedRange(i, 1) orelse return error.TableOutOfBounds;
     return self.entries[range.start];
 }
 
-pub fn set(self: *Table, i: u32, val: FuncRef) Error!void {
+pub fn set(self: *Table, i: u32, val: u64) Error!void {
     const range = self.checkedRange(i, 1) orelse return error.TableOutOfBounds;
     self.entries[range.start] = val;
 }
@@ -71,7 +100,7 @@ pub fn grow(self: *Table, delta: u32) i32 {
     return old_i32;
 }
 
-pub fn fill(self: *Table, start: u32, val: FuncRef, count: u32) Error!void {
+pub fn fill(self: *Table, start: u32, val: u64, count: u32) Error!void {
     const range = self.checkedRange(start, count) orelse return error.TableOutOfBounds;
     @memset(self.entries[range.start..range.stop], val);
 }
@@ -92,23 +121,23 @@ fn checkedRange(self: *const Table, offset: u32, len: u64) ?Range {
     return .{ .start = @intCast(offset), .stop = @intCast(end) };
 }
 
-test "init zeroes entries and get/set use encoded refs" {
+test "init zeroes entries and get/set store opaque handles" {
     var table: Table = try .init(testing.allocator, 2, 3);
     defer table.deinit();
 
     try testing.expectEqual(@as(u32, 2), table.size());
-    try testing.expectEqual(@as(FuncRef, 0), table.entries[0]);
-    try testing.expectEqual(@as(FuncRef, 0), try table.get(0));
+    try testing.expectEqual(@as(u64, 0), table.entries[0]);
+    try testing.expectEqual(@as(u64, 0), try table.get(0));
 
-    // Function index 0 encodes to 1 so it stays distinct from null.
-    try table.set(1, 1);
-    try testing.expectEqual(@as(FuncRef, 1), table.entries[1]);
-    try testing.expectEqual(@as(FuncRef, 1), try table.get(1));
+    // Any non-zero handle is stored verbatim; 0 stays the null funcref.
+    try table.set(1, 0x1001);
+    try testing.expectEqual(@as(u64, 0x1001), table.entries[1]);
+    try testing.expectEqual(@as(u64, 0x1001), try table.get(1));
 
-    try table.set(1, 42);
-    try testing.expectEqual(@as(FuncRef, 42), table.entries[1]);
+    try table.set(1, 0xDEAD_BEEF_0000_0002);
+    try testing.expectEqual(@as(u64, 0xDEAD_BEEF_0000_0002), table.entries[1]);
     try table.set(1, 0);
-    try testing.expectEqual(@as(FuncRef, 0), try table.get(1));
+    try testing.expectEqual(@as(u64, 0), try table.get(1));
 
     try testing.expectError(error.TableOutOfBounds, table.get(2));
     try testing.expectError(error.TableOutOfBounds, table.set(2, 1));
@@ -121,21 +150,21 @@ test "fill and copy respect bounds and overlap" {
     for (0..4) |i| table.entries[i] = @intCast(i + 1);
 
     try table.fill(1, 7, 2);
-    try testing.expectEqualSlices(FuncRef, &.{ 1, 7, 7, 4 }, table.entries);
+    try testing.expectEqualSlices(u64, &.{ 1, 7, 7, 4 }, table.entries);
     try table.fill(0, 0, 4);
-    try testing.expectEqualSlices(FuncRef, &.{ 0, 0, 0, 0 }, table.entries);
+    try testing.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, table.entries);
 
     for (0..4) |i| table.entries[i] = @intCast(i + 1);
     try table.copy(1, 0, 3);
-    try testing.expectEqualSlices(FuncRef, &.{ 1, 1, 2, 3 }, table.entries);
+    try testing.expectEqualSlices(u64, &.{ 1, 1, 2, 3 }, table.entries);
     try table.copy(0, 1, 3);
-    try testing.expectEqualSlices(FuncRef, &.{ 1, 2, 3, 3 }, table.entries);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 3 }, table.entries);
 
     try testing.expectError(error.TableOutOfBounds, table.fill(3, 1, 2));
     try testing.expectError(error.TableOutOfBounds, table.copy(0, 3, 2));
     try testing.expectError(error.TableOutOfBounds, table.copy(3, 0, 2));
     try table.fill(4, 1, 0);
-    try testing.expectEqualSlices(FuncRef, &.{ 1, 2, 3, 3 }, table.entries);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 3 }, table.entries);
     try testing.expectError(error.TableOutOfBounds, table.fill(5, 1, 0));
     try testing.expectError(error.TableOutOfBounds, table.fill(0xFFFF_FFFF, 1, 2));
 }
@@ -146,7 +175,7 @@ test "copy checks bounds before mutating" {
     for (0..4) |i| table.entries[i] = @intCast(i + 1);
 
     try testing.expectError(error.TableOutOfBounds, table.copy(0, 3, 2));
-    try testing.expectEqualSlices(FuncRef, &.{ 1, 2, 3, 4 }, table.entries);
+    try testing.expectEqualSlices(u64, &.{ 1, 2, 3, 4 }, table.entries);
 }
 
 test "grow returns old size, zeroes new entries, and caps at max" {
@@ -156,9 +185,9 @@ test "grow returns old size, zeroes new entries, and caps at max" {
 
     try testing.expectEqual(@as(i32, 2), table.grow(2));
     try testing.expectEqual(@as(u32, 4), table.size());
-    try testing.expectEqual(@as(FuncRef, 0), table.entries[2]);
-    try testing.expectEqual(@as(FuncRef, 0), table.entries[3]);
-    try testing.expectEqual(@as(FuncRef, 9), try table.get(0));
+    try testing.expectEqual(@as(u64, 0), table.entries[2]);
+    try testing.expectEqual(@as(u64, 0), table.entries[3]);
+    try testing.expectEqual(@as(u64, 9), try table.get(0));
 
     try testing.expectEqual(@as(i32, -1), table.grow(1));
     try testing.expectEqual(@as(u32, 4), table.size());
@@ -167,5 +196,29 @@ test "grow returns old size, zeroes new entries, and caps at max" {
     var grown: Table = try .init(testing.allocator, 0, 2);
     defer grown.deinit();
     try testing.expectEqual(@as(i32, 0), grown.grow(2));
-    try testing.expectEqualSlices(FuncRef, &.{ 0, 0 }, grown.entries);
+    try testing.expectEqualSlices(u64, &.{ 0, 0 }, grown.entries);
+}
+
+const RetainProbe = struct {
+    calls: u32 = 0,
+};
+
+fn destroyProbe(context: *anyopaque) void {
+    const probe: *RetainProbe = @ptrCast(@alignCast(context));
+    probe.calls += 1;
+}
+
+test "retained owners are destroyed on deinit" {
+    var probe: RetainProbe = .{};
+    var first: Table = try .init(testing.allocator, 1, 1);
+    try first.retain(&probe, &destroyProbe);
+    try first.retain(&probe, &destroyProbe);
+    try testing.expectEqual(@as(u32, 0), probe.calls);
+    first.deinit();
+    try testing.expectEqual(@as(u32, 2), probe.calls);
+
+    var second: Table = try .init(testing.allocator, 0, 0);
+    try second.retain(&probe, &destroyProbe);
+    second.deinit();
+    try testing.expectEqual(@as(u32, 3), probe.calls);
 }

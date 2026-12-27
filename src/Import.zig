@@ -16,12 +16,22 @@ pub const HostFn = *const fn (call: *Call) Trap!void;
 
 pub const Imports = []const Import;
 
+/// Binding for a wasm function exported by another live instance. `target`
+/// points at that instance's stable `Instance.Core`; the importer resolves the
+/// function when linking and calls it by pushing frames on the shared stack,
+/// so cross-instance calls never re-enter `Instance.callFunc`.
+pub const WasmFunc = struct {
+    target: *anyopaque,
+    func_index: u32,
+};
+
 pub const Import = @This();
 
 module: []const u8,
 name: []const u8,
 func: ?HostFn = null,
 context: ?*anyopaque = null,
+wasm_func: ?WasmFunc = null,
 global: ?*Global = null,
 memory: ?*Memory = null,
 table: ?*Table = null,
@@ -37,6 +47,7 @@ pub const SpawnOptions = struct {
 pub fn bindingCount(self: Import) u8 {
     var count: u8 = 0;
     if (self.func != null) count += 1;
+    if (self.wasm_func != null) count += 1;
     if (self.global != null) count += 1;
     if (self.memory != null) count += 1;
     if (self.table != null) count += 1;
@@ -75,6 +86,15 @@ test "import binding count reflects non-null bindings" {
     const table_import: Import = .{ .module = "env", .name = "tbl", .table = &table };
     try testing.expectEqual(@as(u8, 1), table_import.bindingCount());
 
+    const wasm_import: Import = .{
+        .module = "env",
+        .name = "wasm",
+        .wasm_func = .{ .target = &memory, .func_index = 3 },
+    };
+    try testing.expectEqual(@as(u8, 1), wasm_import.bindingCount());
+    try testing.expectEqual(@as(u32, 3), wasm_import.wasm_func.?.func_index);
+    try testing.expectEqual(@as(*anyopaque, &memory), wasm_import.wasm_func.?.target);
+
     const both: Import = .{
         .module = "env",
         .name = "dup",
@@ -82,6 +102,14 @@ test "import binding count reflects non-null bindings" {
         .memory = &memory,
     };
     try testing.expectEqual(@as(u8, 2), both.bindingCount());
+
+    const func_and_wasm: Import = .{
+        .module = "env",
+        .name = "dup",
+        .func = &hostLog,
+        .wasm_func = .{ .target = &memory, .func_index = 0 },
+    };
+    try testing.expectEqual(@as(u8, 2), func_and_wasm.bindingCount());
 }
 
 fn hostLog(call: *Call) Trap!void {

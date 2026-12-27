@@ -1,9 +1,15 @@
 //! Mutable or immutable wasm global, stored as one untyped 64-bit slot.
+//!
+//! Inside an instance the slot holds owned funcref handles (or relative
+//! handles set by the host). `getValue`/`setValue` are the host boundary:
+//! funcref values convert to and from relative handles, so a funcref set by
+//! the host is resolved relative to the instance that later reads it.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const Funcref = @import("Funcref.zig");
 const values = @import("Value.zig");
 const FuncRef = values.FuncRef;
 const Valtype = values.Valtype;
@@ -27,10 +33,24 @@ pub fn init(valtype: Valtype, mutability: Mutability, value: Value) Global {
     };
 }
 
+/// Raw slot read for the interpreter. The slot is a handle for funcref
+/// globals, so ownership survives `global.get`/`global.set`.
+pub fn getSlot(self: *const Global) u64 {
+    return self.slot;
+}
+
+/// Raw slot write for the interpreter. Validation guarantees the global is
+/// mutable and the slot's type matches the declared valtype.
+pub fn setSlot(self: *Global, slot: u64) void {
+    self.slot = slot;
+}
+
 pub fn getValue(self: *const Global) Value {
     return decodeValue(self.valtype, self.slot);
 }
 
+/// Sets a value from the host boundary. Funcref values encode as relative
+/// handles and are resolved against whichever instance reads them next.
 pub fn setValue(self: *Global, value: Value) Error!void {
     if (self.mutability == .constant) return error.ImmutableGlobal;
     if (value.valtype() != self.valtype) return error.TypeMismatch;
@@ -38,14 +58,14 @@ pub fn setValue(self: *Global, value: Value) Error!void {
 }
 
 /// Encodes i32/f32 into the low 32 bits zero-extended, i64/f64 across all 64
-/// bits, and funcref as 0 for null or `func_index + 1`.
+/// bits, and funcref as 0 for null or a relative handle otherwise.
 pub fn encodeValue(value: Value) u64 {
     return switch (value) {
         .i32 => |v| @as(u64, @as(u32, @bitCast(v))),
         .i64 => |v| @bitCast(v),
         .f32 => |v| @as(u64, @as(u32, @bitCast(v))),
         .f64 => |v| @bitCast(v),
-        .funcref => |ref| if (ref) |index| @as(u64, index) + 1 else 0,
+        .funcref => |ref| if (ref) |index| Funcref.relative(index) else 0,
     };
 }
 
@@ -55,7 +75,7 @@ pub fn decodeValue(valtype: Valtype, slot: u64) Value {
         .i64 => .{ .i64 = @bitCast(slot) },
         .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(slot))) },
         .f64 => .{ .f64 = @bitCast(slot) },
-        .funcref => .{ .funcref = if (slot == 0) null else @as(FuncRef, @truncate(slot - 1)) },
+        .funcref => .{ .funcref = Funcref.index(slot) },
     };
 }
 
@@ -88,21 +108,38 @@ test "i32 and f32 slots zero-extend and keep float bits" {
     try testing.expectEqual(f64_bits, @as(u64, @bitCast(decodeValue(.f64, f64_bits).f64)));
 }
 
-test "funcref encoding is null=0 and index+1 otherwise" {
+test "funcref encoding is null=0 and relative handles otherwise" {
     try testing.expectEqual(@as(u64, 0), encodeValue(.{ .funcref = null }));
+    try testing.expectEqual(Funcref.relative(0), encodeValue(.{ .funcref = 0 }));
     try testing.expectEqual(@as(u64, 1), encodeValue(.{ .funcref = 0 }));
-    try testing.expectEqual(@as(u64, 6), encodeValue(.{ .funcref = 5 }));
+    try testing.expectEqual(@as(u64, 11), encodeValue(.{ .funcref = 5 }));
 
     try testing.expectEqual(@as(?FuncRef, null), decodeValue(.funcref, 0).funcref);
     try testing.expectEqual(@as(?FuncRef, 0), decodeValue(.funcref, 1).funcref);
-    try testing.expectEqual(@as(?FuncRef, 5), decodeValue(.funcref, 6).funcref);
+    try testing.expectEqual(@as(?FuncRef, 5), decodeValue(.funcref, 11).funcref);
 
     var global: Global = .init(.funcref, .mutable, .{ .funcref = 5 });
-    try testing.expectEqual(@as(u64, 6), global.slot);
+    try testing.expectEqual(@as(u64, 11), global.slot);
     try testing.expectEqual(@as(?FuncRef, 5), global.getValue().funcref);
     try global.setValue(.{ .funcref = null });
     try testing.expectEqual(@as(u64, 0), global.slot);
     try testing.expectEqual(@as(?FuncRef, null), global.getValue().funcref);
+}
+
+test "raw slots preserve owned handles and getValue decodes them" {
+    var instance_tag: u32 = 0;
+    var object: Funcref.Obj = .{ .instance = &instance_tag, .func_index = 7 };
+    const handle = Funcref.owned(&object);
+
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
+    try testing.expectEqual(@as(u64, 0), global.getSlot());
+    global.setSlot(handle);
+    try testing.expectEqual(handle, global.getSlot());
+    try testing.expectEqual(@as(?FuncRef, 7), global.getValue().funcref);
+
+    // Relative handles also decode, resolving in the reader's own space.
+    global.setSlot(Funcref.relative(3));
+    try testing.expectEqual(@as(?FuncRef, 3), global.getValue().funcref);
 }
 
 test "setValue rejects immutability and type mismatches" {

@@ -3,8 +3,13 @@
 //! instruction's function and absolute module byte offset.
 //!
 //! The value stack is untyped `u64` slots; types come from validation. i32 and
-//! f32 occupy the low 32 bits zero-extended; funcref slots are 0 for null and
-//! `func_index + 1` otherwise.
+//! f32 occupy the low 32 bits zero-extended; funcref slots hold `Funcref`
+//! handles (0 null, non-zero owned or relative handles).
+//!
+//! `Instance.run` executes frames on the root instance's shared stack, while
+//! each frame resolves functions, memory, tables, and globals through the
+//! `Core` of the instance that owns the frame. That lets a function owned by
+//! another instance run correctly after a cross-instance `call_indirect`.
 
 const std = @import("std");
 const assert = std.debug.assert;
@@ -12,8 +17,10 @@ const mem = std.mem;
 const testing = std.testing;
 
 const Call = @import("Call.zig");
+const Funcref = @import("Funcref.zig");
 const Import = @import("Import.zig");
 const Instance = @import("Instance.zig");
+const Core = Instance.Core;
 const Frame = Instance.Frame;
 const InstrModule = @import("Instr.zig");
 const Imm = InstrModule.Imm;
@@ -28,14 +35,14 @@ const Validated = @import("Validated.zig");
 const Target = Validated.Target;
 const ValidatedFn = Validated.ValidatedFn;
 const value_mod = @import("Value.zig");
-const FuncRef = value_mod.FuncRef;
 
 /// Executes frames until the frame stack empties or a host call sets
 /// `exit_code`. Results stay on `inst.values` for the caller to collect.
 pub fn run(inst: *Instance) Trap!void {
     while (inst.fp > 0 and inst.exit_code == null) {
         const frame = &inst.frames[inst.fp - 1];
-        const vfn = bodyOf(inst, frame.func);
+        const owner = frame.inst;
+        const vfn = bodyOf(owner, frame.func);
         if (frame.pc >= vfn.code.len) {
             returnFromFrame(inst, frame, vfn);
             continue;
@@ -54,15 +61,18 @@ pub fn run(inst: *Instance) Trap!void {
     }
 }
 
-fn bodyOf(inst: *const Instance, func_index: u32) *const ValidatedFn {
-    const fn_index = switch (inst.funcs[func_index]) {
+fn bodyOf(owner: *const Core, func_index: u32) *const ValidatedFn {
+    // Frames are only pushed for the ultimate wasm owner, so `.foreign` and
+    // `.host` entries never reach here.
+    const fn_index = switch (owner.funcs[func_index]) {
         .wasm => |index| index,
-        .host => unreachable,
+        .host, .foreign => unreachable,
     };
-    return &inst.module.validated.funcs[fn_index];
+    return &owner.module.validated.funcs[fn_index];
 }
 
 fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: Instr) Trap!void {
+    const owner = frame.inst;
     switch (instr.op) {
         .unreachable_ => return error.Unreachable,
         .nop, .block, .loop, .end => {},
@@ -86,15 +96,18 @@ fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: Instr
             branchTo(inst, frame, vfn.targets[target_index]);
         },
         .return_x => returnFromFrame(inst, frame, vfn),
-        .call => try inst.enterCall(instr.imm.idx),
-        .call_indirect => try callIndirect(inst, instr.imm.call_indirect),
+        .call => try inst.enterCallIn(owner, instr.imm.idx),
+        .call_indirect => try callIndirect(inst, frame, instr.imm.call_indirect),
         .drop => inst.sp -= 1,
         .select, .select_t => select(inst),
         .local_get => push(inst, inst.values[frame.base + instr.imm.idx]),
         .local_set => inst.values[frame.base + instr.imm.idx] = pop(inst),
         .local_tee => inst.values[frame.base + instr.imm.idx] = inst.values[inst.sp - 1],
-        .global_get => push(inst, inst.globals[instr.imm.idx].slot),
-        .global_set => inst.globals[instr.imm.idx].slot = pop(inst),
+        .ref_null => push(inst, 0),
+        .ref_func => push(inst, owner.funcRefHandle(instr.imm.idx) orelse unreachable),
+        .ref_is_null => push(inst, @intFromBool(pop(inst) == 0)),
+        .global_get => push(inst, owner.globals[instr.imm.idx].getSlot()),
+        .global_set => owner.globals[instr.imm.idx].setSlot(pop(inst)),
         .table_get,
         .table_set,
         .table_init,
@@ -103,7 +116,7 @@ fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: Instr
         .table_grow,
         .table_size,
         .table_fill,
-        => try tableOp(inst, instr),
+        => try tableOp(inst, frame, instr),
         .i32_load,
         .i64_load,
         .f32_load,
@@ -133,7 +146,7 @@ fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: Instr
         .data_drop,
         .memory_copy,
         .memory_fill,
-        => try memoryOp(inst, instr),
+        => try memoryOp(inst, frame, instr),
         else => try arithmetic(inst, instr),
     }
 }
@@ -167,43 +180,58 @@ fn select(inst: *Instance) void {
     push(inst, if (cond != 0) lhs else rhs);
 }
 
-fn callIndirect(inst: *Instance, imm: @FieldType(Imm, "call_indirect")) Trap!void {
+fn callIndirect(inst: *Instance, frame: *Frame, imm: @FieldType(Imm, "call_indirect")) Trap!void {
+    const caller = frame.inst;
     const table_index: usize = imm.table_index;
-    if (table_index >= inst.tables.len) return error.UndefinedElement;
-    const table = inst.tables[table_index];
+    if (table_index >= caller.tables.len) return error.UndefinedElement;
+    const table = caller.tables[table_index];
     const element = popI32(inst);
-    const slot = table.get(element) catch return error.UndefinedElement;
-    if (slot == 0) return error.UninitializedElement;
-    const func_index = slot - 1;
-    const index: usize = func_index;
-    if (index >= inst.funcs.len) return error.IndirectCallTypeMismatch;
-    const actual = inst.module.validated.func_types[index];
-    const declared = inst.module.raw.types[imm.type_index];
+    const handle = table.get(element) catch return error.UndefinedElement;
+    if (Funcref.isNull(handle)) return error.UninitializedElement;
+
+    var owner: *Core = caller;
+    var func_index: u32 = undefined;
+    if (Funcref.obj(handle)) |object| {
+        owner = @ptrCast(@alignCast(object.instance));
+        func_index = object.func_index;
+    } else {
+        func_index = Funcref.index(handle) orelse return error.UninitializedElement;
+    }
+    if (func_index >= owner.funcs.len) return error.IndirectCallTypeMismatch;
+
+    const resolved = owner.resolveFunc(func_index) orelse
+        return error.IndirectCallTypeMismatch;
+    const declared = caller.module.raw.types[imm.type_index];
+    const actual = switch (resolved) {
+        .host => |h| h.func_type,
+        .wasm => |w| w.func_type,
+    };
     if (!actual.eql(declared)) return error.IndirectCallTypeMismatch;
-    return inst.enterCall(func_index);
+    return inst.enterCallResolved(resolved);
 }
 
 // ---- Table and bulk-table operations ----
 
-fn tableOp(inst: *Instance, instr: Instr) Trap!void {
+fn tableOp(inst: *Instance, frame: *Frame, instr: Instr) Trap!void {
+    const owner = frame.inst;
     switch (instr.op) {
         .table_get => {
-            const table = inst.tables[tableIndexOf(instr.imm)];
+            const table = owner.tables[tableIndexOf(instr.imm)];
             const index = popI32(inst);
             const slot = table.get(index) catch return error.TableOutOfBounds;
             push(inst, slot);
         },
         .table_set => {
-            const table = inst.tables[tableIndexOf(instr.imm)];
-            const slot: u32 = @truncate(pop(inst));
+            const table = owner.tables[tableIndexOf(instr.imm)];
+            const slot = pop(inst);
             const index = popI32(inst);
             table.set(index, slot) catch return error.TableOutOfBounds;
         },
-        .table_size => push(inst, inst.tables[tableIndexOf(instr.imm)].size()),
+        .table_size => push(inst, owner.tables[tableIndexOf(instr.imm)].size()),
         .table_grow => {
-            const table = inst.tables[tableIndexOf(instr.imm)];
+            const table = owner.tables[tableIndexOf(instr.imm)];
             const delta = popI32(inst);
-            const init: u32 = @truncate(pop(inst));
+            const init = pop(inst);
             const previous = table.grow(delta);
             if (previous >= 0 and init != 0) {
                 // `Table.grow` fills new entries with null; wasm fills them
@@ -214,29 +242,30 @@ fn tableOp(inst: *Instance, instr: Instr) Trap!void {
             pushI32(inst, @bitCast(previous));
         },
         .table_fill => {
-            const table = inst.tables[tableIndexOf(instr.imm)];
+            const table = owner.tables[tableIndexOf(instr.imm)];
             const length = popI32(inst);
-            const slot: u32 = @truncate(pop(inst));
+            const slot = pop(inst);
             const dest = popI32(inst);
             table.fill(dest, slot, length) catch return error.TableOutOfBounds;
         },
-        .elem_drop => inst.elem_dropped[tableIndexOf(instr.imm)] = true,
-        .table_init => try tableInit(inst, instr.imm),
-        .table_copy => try tableCopy(inst, instr.imm),
+        .elem_drop => owner.elem_dropped[tableIndexOf(instr.imm)] = true,
+        .table_init => try tableInit(inst, frame, instr.imm),
+        .table_copy => try tableCopy(inst, frame, instr.imm),
         else => unreachable,
     }
 }
 
-fn tableInit(inst: *Instance, imm: Imm) Trap!void {
+fn tableInit(inst: *Instance, frame: *Frame, imm: Imm) Trap!void {
+    const owner = frame.inst;
     // The validator emits `misc.a = elem segment, misc.b = table`.
     const pair = indexPair(imm);
-    const table = inst.tables[pair.b];
+    const table = owner.tables[pair.b];
     const segment = pair.a;
     const length = popI32(inst);
     const src = popI32(inst);
     const dest = popI32(inst);
-    const exprs = inst.module.validated.elem_inits[segment];
-    const available: u64 = if (inst.elem_dropped[segment]) 0 else exprs.len;
+    const exprs = owner.module.validated.elem_inits[segment];
+    const available: u64 = if (owner.elem_dropped[segment]) 0 else exprs.len;
     const table_size: u64 = table.size();
     if (@as(u64, src) + length > available) return error.TableOutOfBounds;
     if (@as(u64, dest) + length > table_size) return error.TableOutOfBounds;
@@ -244,15 +273,16 @@ fn tableInit(inst: *Instance, imm: Imm) Trap!void {
     for (0..length) |i| {
         const expr = exprs[base + i];
         const offset = dest + @as(u32, @intCast(i));
-        table.set(offset, inst.elemSlot(expr)) catch return error.TableOutOfBounds;
+        table.set(offset, owner.elemSlot(expr)) catch return error.TableOutOfBounds;
     }
 }
 
-fn tableCopy(inst: *Instance, imm: Imm) Trap!void {
+fn tableCopy(inst: *Instance, frame: *Frame, imm: Imm) Trap!void {
     // `misc.a` is the destination table, `misc.b` the source.
+    const owner = frame.inst;
     const pair = indexPair(imm);
-    const dest_table = inst.tables[pair.a];
-    const src_table = inst.tables[pair.b];
+    const dest_table = owner.tables[pair.a];
+    const src_table = owner.tables[pair.b];
     const length = popI32(inst);
     const src = popI32(inst);
     const dest = popI32(inst);
@@ -279,79 +309,137 @@ fn tableCopy(inst: *Instance, imm: Imm) Trap!void {
 
 const MemoryRange = struct { memory: *Memory, start: usize };
 
-fn memoryOp(inst: *Instance, instr: Instr) Trap!void {
+fn memoryOp(inst: *Instance, frame: *Frame, instr: Instr) Trap!void {
+    const owner = frame.inst;
     const memarg = switch (instr.imm) {
         .memarg => |value| value,
         else => MemArg{ .offset = 0, .alignment = 0 },
     };
     switch (instr.op) {
-        .i32_load => push(inst, try loadLe(inst, u32, memarg)),
-        .i64_load => push(inst, try loadLe(inst, u64, memarg)),
-        .f32_load => push(inst, try loadLe(inst, u32, memarg)),
-        .f64_load => push(inst, try loadLe(inst, u64, memarg)),
-        .i32_load8_s => push(inst, signExtendI32(i8, @bitCast(try loadLe(inst, u8, memarg)))),
-        .i32_load8_u => push(inst, try loadLe(inst, u8, memarg)),
-        .i32_load16_s => push(inst, signExtendI32(i16, @bitCast(try loadLe(inst, u16, memarg)))),
-        .i32_load16_u => push(inst, try loadLe(inst, u16, memarg)),
-        .i64_load8_s => push(inst, signExtendI64(i8, @bitCast(try loadLe(inst, u8, memarg)))),
-        .i64_load8_u => push(inst, try loadLe(inst, u8, memarg)),
-        .i64_load16_s => push(inst, signExtendI64(i16, @bitCast(try loadLe(inst, u16, memarg)))),
-        .i64_load16_u => push(inst, try loadLe(inst, u16, memarg)),
-        .i64_load32_s => push(inst, signExtendI64(i32, @bitCast(try loadLe(inst, u32, memarg)))),
-        .i64_load32_u => push(inst, try loadLe(inst, u32, memarg)),
+        .i32_load,
+        .i64_load,
+        .f32_load,
+        .f64_load,
+        .i32_load8_s,
+        .i32_load8_u,
+        .i32_load16_s,
+        .i32_load16_u,
+        .i64_load8_s,
+        .i64_load8_u,
+        .i64_load16_s,
+        .i64_load16_u,
+        .i64_load32_s,
+        .i64_load32_u,
+        => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
+            switch (instr.op) {
+                .i32_load => push(inst, try loadLe(inst, memory, u32, memarg)),
+                .i64_load => push(inst, try loadLe(inst, memory, u64, memarg)),
+                .f32_load => push(inst, try loadLe(inst, memory, u32, memarg)),
+                .f64_load => push(inst, try loadLe(inst, memory, u64, memarg)),
+                .i32_load8_s => push(
+                    inst,
+                    signExtendI32(i8, @bitCast(try loadLe(inst, memory, u8, memarg))),
+                ),
+                .i32_load8_u => push(inst, try loadLe(inst, memory, u8, memarg)),
+                .i32_load16_s => push(
+                    inst,
+                    signExtendI32(i16, @bitCast(try loadLe(inst, memory, u16, memarg))),
+                ),
+                .i32_load16_u => push(inst, try loadLe(inst, memory, u16, memarg)),
+                .i64_load8_s => push(
+                    inst,
+                    signExtendI64(i8, @bitCast(try loadLe(inst, memory, u8, memarg))),
+                ),
+                .i64_load8_u => push(inst, try loadLe(inst, memory, u8, memarg)),
+                .i64_load16_s => push(
+                    inst,
+                    signExtendI64(i16, @bitCast(try loadLe(inst, memory, u16, memarg))),
+                ),
+                .i64_load16_u => push(inst, try loadLe(inst, memory, u16, memarg)),
+                .i64_load32_s => push(
+                    inst,
+                    signExtendI64(i32, @bitCast(try loadLe(inst, memory, u32, memarg))),
+                ),
+                .i64_load32_u => push(inst, try loadLe(inst, memory, u32, memarg)),
+                else => unreachable,
+            }
+        },
         .i32_store, .f32_store => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
             const value = popI32(inst);
-            try storeLe(inst, memarg, u32, value);
+            try storeLe(inst, memory, memarg, u32, value);
         },
         .i64_store, .f64_store => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
             const value = pop(inst);
-            try storeLe(inst, memarg, u64, value);
+            try storeLe(inst, memory, memarg, u64, value);
         },
-        .i32_store8 => try storeLe(inst, memarg, u8, @truncate(popI32(inst))),
-        .i32_store16 => try storeLe(inst, memarg, u16, @truncate(popI32(inst))),
-        .i64_store8 => try storeLe(inst, memarg, u8, @truncate(pop(inst))),
-        .i64_store16 => try storeLe(inst, memarg, u16, @truncate(pop(inst))),
-        .i64_store32 => try storeLe(inst, memarg, u32, @truncate(pop(inst))),
-        .memory_size => push(inst, if (inst.memory_ptr) |memory| memory.sizePages() else 0),
+        .i32_store8 => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
+            try storeLe(inst, memory, memarg, u8, @truncate(popI32(inst)));
+        },
+        .i32_store16 => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
+            try storeLe(inst, memory, memarg, u16, @truncate(popI32(inst)));
+        },
+        .i64_store8 => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
+            try storeLe(inst, memory, memarg, u8, @truncate(pop(inst)));
+        },
+        .i64_store16 => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
+            try storeLe(inst, memory, memarg, u16, @truncate(pop(inst)));
+        },
+        .i64_store32 => {
+            const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
+            try storeLe(inst, memory, memarg, u32, @truncate(pop(inst)));
+        },
+        .memory_size => push(inst, if (owner.memory_ptr) |memory| memory.sizePages() else 0),
         .memory_grow => {
             const delta = popI32(inst);
-            const previous: i32 = if (inst.memory_ptr) |memory| memory.grow(delta) else -1;
+            const previous: i32 = if (owner.memory_ptr) |memory| memory.grow(delta) else -1;
             pushI32(inst, @bitCast(previous));
         },
-        .memory_init => try memoryInit(inst, instr.imm),
-        .data_drop => inst.data_dropped[tableIndexOf(instr.imm)] = true,
-        .memory_copy => try memoryCopy(inst),
-        .memory_fill => try memoryFill(inst),
+        .memory_init => try memoryInit(inst, owner, instr.imm),
+        .data_drop => owner.data_dropped[tableIndexOf(instr.imm)] = true,
+        .memory_copy => try memoryCopy(inst, owner),
+        .memory_fill => try memoryFill(inst, owner),
         else => unreachable,
     }
 }
 
-fn memRange(inst: *Instance, memarg: MemArg, size: u64) Trap!MemoryRange {
-    const memory = inst.memory_ptr orelse return error.MemoryOutOfBounds;
+fn memRange(inst: *Instance, memory: *Memory, memarg: MemArg, size: u64) Trap!MemoryRange {
     const address: u64 = @as(u64, popI32(inst)) + memarg.offset;
     const capacity: u64 = memory.bytes.len;
     if (address + size > capacity) return error.MemoryOutOfBounds;
     return .{ .memory = memory, .start = @intCast(address) };
 }
 
-fn loadLe(inst: *Instance, comptime T: type, memarg: MemArg) Trap!T {
-    const range = try memRange(inst, memarg, @sizeOf(T));
+fn loadLe(inst: *Instance, memory: *Memory, comptime T: type, memarg: MemArg) Trap!T {
+    const range = try memRange(inst, memory, memarg, @sizeOf(T));
     return mem.readInt(T, range.memory.bytes[range.start..][0..@sizeOf(T)], .little);
 }
 
-fn storeLe(inst: *Instance, memarg: MemArg, comptime T: type, value: T) Trap!void {
-    const range = try memRange(inst, memarg, @sizeOf(T));
+fn storeLe(
+    inst: *Instance,
+    memory: *Memory,
+    memarg: MemArg,
+    comptime T: type,
+    value: T,
+) Trap!void {
+    const range = try memRange(inst, memory, memarg, @sizeOf(T));
     mem.writeInt(T, range.memory.bytes[range.start..][0..@sizeOf(T)], value, .little);
 }
 
-fn memoryInit(inst: *Instance, imm: Imm) Trap!void {
-    const memory = inst.memory_ptr orelse return error.MemoryOutOfBounds;
+fn memoryInit(inst: *Instance, owner: *const Core, imm: Imm) Trap!void {
+    const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
     const segment = tableIndexOf(imm);
     const length = popI32(inst);
     const src = popI32(inst);
     const dest = popI32(inst);
-    const bytes = inst.module.raw.data[segment].bytes;
-    const available: u64 = if (inst.data_dropped[segment]) 0 else bytes.len;
+    const bytes = owner.module.raw.data[segment].bytes;
+    const available: u64 = if (owner.data_dropped[segment]) 0 else bytes.len;
     const capacity: u64 = memory.bytes.len;
     if (@as(u64, src) + length > available) return error.MemoryOutOfBounds;
     if (@as(u64, dest) + length > capacity) return error.MemoryOutOfBounds;
@@ -361,8 +449,8 @@ fn memoryInit(inst: *Instance, imm: Imm) Trap!void {
     @memcpy(memory.bytes[to .. to + length], bytes[from .. from + length]);
 }
 
-fn memoryCopy(inst: *Instance) Trap!void {
-    const memory = inst.memory_ptr orelse return error.MemoryOutOfBounds;
+fn memoryCopy(inst: *Instance, owner: *const Core) Trap!void {
+    const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
     const length = popI32(inst);
     const src = popI32(inst);
     const dest = popI32(inst);
@@ -375,8 +463,8 @@ fn memoryCopy(inst: *Instance) Trap!void {
     @memmove(memory.bytes[to .. to + length], memory.bytes[from .. from + length]);
 }
 
-fn memoryFill(inst: *Instance) Trap!void {
-    const memory = inst.memory_ptr orelse return error.MemoryOutOfBounds;
+fn memoryFill(inst: *Instance, owner: *const Core) Trap!void {
+    const memory = owner.memory_ptr orelse return error.MemoryOutOfBounds;
     const length = popI32(inst);
     const value = popI32(inst);
     const dest = popI32(inst);
@@ -396,10 +484,6 @@ fn arithmetic(inst: *Instance, instr: Instr) Trap!void {
         .i64_const => push(inst, @as(u64, @bitCast(instr.imm.i64))),
         .f32_const => push(inst, instr.imm.f32),
         .f64_const => push(inst, instr.imm.f64),
-        .ref_null => push(inst, 0),
-        .ref_func => push(inst, @as(u64, instr.imm.idx) + 1),
-        .ref_is_null => push(inst, @intFromBool(pop(inst) == 0)),
-
         .i32_eqz => push(inst, @intFromBool(numeric.i32Eqz(popI32(inst)))),
         .i32_eq,
         .i32_ne,
@@ -1308,9 +1392,12 @@ test "table get, set, grow, fill, init, copy and drop" {
     const result = try inst.call("probe", .{});
     try testing.expectEqual(@as(i32, 6), result.single().i32);
     try testing.expectEqual(@as(u32, 4), inst.tables[0].size());
-    // Slots are encoded: function 0 is 1, null is 0.
-    try testing.expectEqual(@as(FuncRef, 1), try inst.tables[0].get(0));
-    try testing.expectEqual(@as(FuncRef, 1), try inst.tables[0].get(3));
+    // Entries hold owned handles: non-zero, and resolving to function 0.
+    const handle = try inst.tables[0].get(0);
+    try testing.expect(handle != 0);
+    try testing.expect(Funcref.obj(handle) != null);
+    try testing.expectEqual(@as(?u32, 0), Funcref.index(handle));
+    try testing.expectEqual(handle, try inst.tables[0].get(3));
 }
 
 test "host call passes arguments, writes results and can request exit" {

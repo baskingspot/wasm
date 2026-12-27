@@ -6,6 +6,8 @@ const assert = std.debug.assert;
 const mem = std.mem;
 const testing = std.testing;
 
+const Funcref = @import("Funcref.zig");
+
 pub const Valtype = enum(u8) {
     i32 = 0x7F,
     i64 = 0x7E,
@@ -13,15 +15,16 @@ pub const Valtype = enum(u8) {
     f64 = 0x7C,
     funcref = 0x70,
 
-    /// Decode an instance stack slot to a value of this type. i32/f32 live in
-    /// the low 32 bits; funcref is 0 for null and index+1 otherwise.
+    /// Decode a slot to a self-contained value of this type. i32/f32 live in
+    /// the low 32 bits; funcref handles decode through `Funcref.index`, so
+    /// null stays null and both owned and relative handles yield an index.
     pub fn decode(self: Valtype, slot: u64) Value {
         return switch (self) {
             .i32 => .{ .i32 = @bitCast(@as(u32, @truncate(slot))) },
             .i64 => .{ .i64 = @bitCast(slot) },
             .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(slot))) },
             .f64 => .{ .f64 = @bitCast(slot) },
-            .funcref => .{ .funcref = if (slot == 0) null else @as(FuncRef, @truncate(slot - 1)) },
+            .funcref => .{ .funcref = Funcref.index(slot) },
         };
     }
 };
@@ -38,8 +41,8 @@ pub const FuncType = struct {
     }
 };
 
-/// Index in the instance function index space. Slot encoding stores index+1 so
-/// that zero is null.
+/// Index in the instance function index space. Values at the host/global
+/// boundary encode as relative handles (`Funcref.relative`), not raw indices.
 pub const FuncRef = u32;
 
 pub const Value = union(enum) {
@@ -59,15 +62,16 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Encode to an instance stack slot: i32/f32 zero-extended to 64 bits,
-    /// i64/f64 full width, funcref 0 = null and index+1 otherwise.
+    /// Encode to a self-contained slot: i32/f32 zero-extended to 64 bits,
+    /// i64/f64 full width, funcref null as 0 and a relative handle otherwise.
+    /// An instance boundary converts the relative handle to an owned handle.
     pub fn encode(self: Value) u64 {
         return switch (self) {
             .i32 => |v| @as(u64, @as(u32, @bitCast(v))),
             .i64 => |v| @bitCast(v),
             .f32 => |v| @as(u64, @as(u32, @bitCast(v))),
             .f64 => |v| @bitCast(v),
-            .funcref => |ref| if (ref) |index| @as(u64, index) + 1 else 0,
+            .funcref => |ref| if (ref) |index| Funcref.relative(index) else 0,
         };
     }
 };
@@ -176,14 +180,15 @@ test "i32 and f32 slots zero-extend, floats keep bits" {
     try testing.expectEqual(wide, Valtype.f64.decode(wide).encode());
 }
 
-test "funcref slots encode null as 0 and index+1 otherwise" {
+test "funcref slots encode null as 0 and relative handles otherwise" {
     try testing.expectEqual(@as(u64, 0), (Value{ .funcref = null }).encode());
+    try testing.expectEqual(Funcref.relative(0), (Value{ .funcref = 0 }).encode());
     try testing.expectEqual(@as(u64, 1), (Value{ .funcref = 0 }).encode());
-    try testing.expectEqual(@as(u64, 42), (Value{ .funcref = 41 }).encode());
+    try testing.expectEqual(@as(u64, 83), (Value{ .funcref = 41 }).encode());
 
     try testing.expectEqual(@as(?FuncRef, null), Valtype.funcref.decode(0).funcref);
     try testing.expectEqual(@as(?FuncRef, 0), Valtype.funcref.decode(1).funcref);
-    try testing.expectEqual(@as(?FuncRef, 41), Valtype.funcref.decode(42).funcref);
+    try testing.expectEqual(@as(?FuncRef, 41), Valtype.funcref.decode(83).funcref);
 }
 
 test "func type equality compares params and results" {
