@@ -1,9 +1,48 @@
-# Acceptance guests (short note)
+# Acceptance guests
 
 Zig 0.17.1 guest programs for the `docs/slop/design.md` acceptance requirement.
-Not wired into `build.zig` or CI yet. Artifacts go to `/tmp`, never the repo.
+`zig build acceptance` is the wired entry point; artifacts go to the build
+cache, never the repo.
 
-## Recipes
+## How `zig build acceptance` runs them
+
+`build.zig` builds everything and runs `test/acceptance/check.zig`:
+
+- `test/acceptance/src/hello.zig` and `args_env_file.zig` are cross-compiled
+  to `wasm32-wasi` (`-O ReleaseSmall`, CPU model `lime1`) and also built for
+  the host natively for output comparison.
+- `test/acceptance/src/freestanding.zig` is cross-compiled to
+  `wasm32-freestanding` (`-O ReleaseSmall`, `lime1`, entry disabled,
+  `-rdynamic`).
+- `test/acceptance/run_wasm.zig` is built for the host with the `wasm` and
+  `wasm-wasi` modules. Usage: `run_wasm <module.wasm> [guest args...]`. It
+  reads the module, creates `Capabilities` with `initIo`, sets argv to
+  `["args_env_file", ...guest args]`, forwards the host's `WASM_ACCEPT_ENV`
+  if present, adds a read/write preopen named `scratch` (resolved relative to
+  its cwd), spawns the instance with fuel 100,000,000 and 4096 memory pages,
+  and calls `_start`. Exit status comes from `proc_exit` (`exitCode`), a
+  normal return is 0, and a trap prints its name and trap info to stderr and
+  exits 1.
+- `test/acceptance/check.zig` is built for the host with the `wasm` module and
+  receives the six artifact paths as positional arguments:
+  `hello_native args_env_file_native hello_wasm args_env_file_wasm
+  freestanding_wasm run_wasm` (the same set is accepted via `--native-hello`,
+  `--native-args`, `--wasm-hello`, `--wasm-args`, `--freestanding`,
+  `--run-wasm`).
+
+For `hello` and `args_env_file`, `check` creates two fresh sandbox directories
+under `/tmp` (each with a `scratch/` subdirectory), runs the native binary and
+`run_wasm <wasm> [alpha]` with cwd set to its sandbox and a child environment
+containing `WASM_ACCEPT_ENV=beta`, then compares exit success, stdout bytes,
+and stderr bytes and removes the sandboxes. For `freestanding`, it compiles and
+spawns the module with no imports and default limits and checks the exported
+functions directly. Each case prints `PASS` or `FAIL` (mismatches include the
+escaped byte strings), followed by an `acceptance: N/3 passed` summary; the
+process exits nonzero if any case fails.
+
+## Manual recipes
+
+The same artifacts can be built by hand:
 
 ```sh
 zig build-exe test/acceptance/src/hello.zig -target wasm32-wasi \
@@ -21,6 +60,15 @@ zig build-exe test/acceptance/src/hello.zig -O ReleaseSmall \
     -femit-bin=/tmp/wasm-accept/hello.native
 zig build-exe test/acceptance/src/args_env_file.zig -O ReleaseSmall \
     -femit-bin=/tmp/wasm-accept/args_env_file.native
+```
+
+To run one guest by hand, make a sandbox with a `scratch/` directory, build
+`run_wasm` against the two modules, and invoke it from that directory:
+
+```sh
+mkdir -p /tmp/wasm-scratch/scratch
+cd /tmp/wasm-scratch
+WASM_ACCEPT_ENV=beta /path/to/run_wasm /tmp/wasm-accept/args_env_file.wasm alpha
 ```
 
 ## Observed facts (Zig 0.17.1)
@@ -81,3 +129,5 @@ Compiled all three with the commands above. Native `args_env_file` with
 preview1 (`args: ["args_env_file", "alpha"]`, `preopens: { scratch: ... }`)
 produced identical output (shown above), and `hello.wasm` ran under Node WASI
 with exit 0. Node also instantiated and called `freestanding.wasm`.
+`zig build acceptance` runs the same checks through `wasm` + `wasm-wasi` and
+`check`, without Node.
