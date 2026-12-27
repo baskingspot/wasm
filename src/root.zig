@@ -11,7 +11,7 @@ const instance = @import("Instance.zig");
 const memory = @import("Memory.zig");
 const module_file = @import("Module.zig");
 const table = @import("Table.zig");
-const trap = @import("Trap.zig");
+const trap = @import("trap.zig");
 const validator = @import("Validator.zig");
 const values = @import("Value.zig");
 

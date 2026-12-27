@@ -69,7 +69,7 @@ live in [wast-scope.md](wast-scope.md).
 ## Files and dependency direction
 
 ```
-src/Trap.zig, Value.zig, Funcref.zig, Import.zig, Call.zig (root contract types)
+src/trap.zig, Value.zig, Funcref.zig, Import.zig, Call.zig (root contract types)
 src/RawModule.zig, Decoder.zig             -> RawModule (borrows bytes)
 src/Instr.zig, Validated.zig, Validator.zig -> ValidatedFn (owns Instr[])
 src/Memory.zig, Table.zig, Global.zig      -> store objects and funcref handles
@@ -1016,7 +1016,7 @@ The variadic recipes pass arguments through `-- {{ ARGS }}`.
 
 Each worker owned these paths exclusively during the build-out; no worker edits
 another's file. All workers implemented against the exact declarations above.
-First integration artifacts (embedding API): `src/Trap.zig`, `src/Value.zig`,
+First integration artifacts (embedding API): `src/trap.zig`, `src/Value.zig`,
 `src/Funcref.zig`, `src/Import.zig`, `src/Call.zig`; other workers could write
 against this contract before those landed. Changes to this contract go through
 `docs/slop/architecture.md` first.
@@ -1027,7 +1027,7 @@ against this contract before those landed. Changes to this contract go through
 | validator     | `src/Instr.zig`, `src/Validated.zig`, `src/Validator.zig`                                                                                      |
 | instance      | `src/Memory.zig`, `src/Table.zig`, `src/Global.zig`, `src/Funcref.zig`, `src/Instance.zig`                                                     |
 | interpreter   | `src/numeric.zig`, `src/interpreter.zig`, `bench/fuel.zig`                                                                                     |
-| embedding API | `src/root.zig`, `src/Trap.zig`, `src/Value.zig`, `src/Import.zig`, `src/Call.zig`, `src/Module.zig`, `src/Name.zig`, `test/fuzz/`, `build.zig` |
+| embedding API | `src/root.zig`, `src/trap.zig`, `src/Value.zig`, `src/Import.zig`, `src/Call.zig`, `src/Module.zig`, `src/Name.zig`, `test/fuzz/`, `build.zig` |
 | WASI host     | `src/wasi/root.zig`, `src/wasi/abi.zig`, `src/wasi/Capabilities.zig`, `src/wasi/Fd.zig`, `src/wasi/Preview1.zig`, `test/acceptance/`           |
 | WAST runner   | `test/wast/{main,runner,script,sexpr}.zig`, `docs/slop/wast-skip.txt`, `docs/slop/wast-scope.md`, `justfile`, `test/testsuite/`                |
 | benchmarks    | `bench/bench.zig`, `bench/fuel.zig`, `bench/fixtures/`, `bench/README.md`, `docs/slop/results/{bench,perf}-20261226.md`                        |

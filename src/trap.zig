@@ -1,4 +1,3 @@
-// ziglint-ignore: Z040
 //! Runtime traps and the source location of the trapping instruction.
 
 const std = @import("std");
