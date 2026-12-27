@@ -10,25 +10,25 @@ default:
 test:
     zig build test --summary all
 
-[doc("Run the WebAssembly spec testsuite through the WAST runner (zig build wast -- <paths> selects files; the default is test/testsuite)")]
+[doc("Run the WebAssembly spec testsuite through the WAST runner; paths select files (just wast test/testsuite/i32.wast), the default is test/testsuite")]
 [group("test")]
-wast:
-    zig build wast --summary all
+wast *ARGS:
+    zig build wast --summary all -- {{ ARGS }}
 
 [doc("Build the acceptance guests for wasm32-wasi and wasm32-freestanding, run them under wasm and wasm-wasi, and compare with the native builds")]
 [group("test")]
 acceptance:
     zig build acceptance --summary all
 
-[doc("Run the interpreter benchmarks in ReleaseFast; the numbers are not claims")]
+[doc("Run the interpreter benchmarks in ReleaseFast; args pass to the binary: just bench --iterations=50000 --filter=memory. The numbers are not claims")]
 [group("bench")]
-bench:
-    zig build bench
+bench *ARGS:
+    zig build bench -- {{ ARGS }}
 
-[doc("Fuzz the decoder, validator, and interpreter with deterministic mutation of seed modules")]
+[doc("Fuzz the decoder, validator, and interpreter with deterministic mutation of seed modules; args pass to the binary: just fuzz --iterations 10000")]
 [group("test")]
-fuzz:
-    zig build fuzz
+fuzz *ARGS:
+    zig build fuzz -- {{ ARGS }}
 
 [doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]

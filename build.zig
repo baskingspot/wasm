@@ -156,15 +156,22 @@ pub fn build(b: *std.Build) void {
     run_check.addFileArg(run_wasm_exe.getEmittedBin());
     acceptance_step.dependOn(&run_check.step);
 
-    // The benchmarks are always ReleaseFast, whatever -Doptimize says.
+    // The benchmarks are always ReleaseFast, whatever -Doptimize says. The
+    // bench executable gets its own ReleaseFast `wasm` module so the
+    // interpreter it times is optimized too, not the shared `mod`.
     const bench_step = b.step("bench", "Run the interpreter benchmarks (ReleaseFast)");
+    const bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
     const bench_exe = b.addExecutable(.{
         .name = "bench",
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/main.zig"),
             .target = target,
             .optimize = .ReleaseFast,
-            .imports = &.{.{ .name = "wasm", .module = mod }},
+            .imports = &.{.{ .name = "wasm", .module = bench_mod }},
         }),
     });
     const run_bench = b.addRunArtifact(bench_exe);
@@ -189,4 +196,11 @@ pub fn build(b: *std.Build) void {
     run_fuzz.setCwd(b.path("."));
     run_fuzz.addPassthruArgs();
     fuzz_step.dependOn(&run_fuzz.step);
+
+    // A bounded smoke run of the fuzzer is part of `test`, so the mutation
+    // harness cannot rot between full `zig build fuzz` runs.
+    const run_fuzz_smoke = b.addRunArtifact(fuzz_exe);
+    run_fuzz_smoke.setCwd(b.path("."));
+    run_fuzz_smoke.addArgs(&.{ "--iterations", "300" });
+    test_step.dependOn(&run_fuzz_smoke.step);
 }
