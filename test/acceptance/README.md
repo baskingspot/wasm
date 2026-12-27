@@ -14,31 +14,48 @@ cache, never the repo.
 - `test/acceptance/src/freestanding.zig` is cross-compiled to
   `wasm32-freestanding` (`-O ReleaseSmall`, `lime1`, entry disabled,
   `-rdynamic`).
-- `test/acceptance/run_wasm.zig` is built for the host with the `wasm` and
-  `wasm-wasi` modules. Usage: `run_wasm <module.wasm> [guest args...]`. It
-  reads the module, creates `Capabilities` with `initIo`, sets argv to
-  `["args_env_file", ...guest args]`, forwards the host's `WASM_ACCEPT_ENV`
-  if present, adds a read/write preopen named `scratch` (resolved relative to
-  its cwd), spawns the instance with fuel 100,000,000 and 4096 memory pages,
-  and calls `_start`. Exit status comes from `proc_exit` (`exitCode`), a
-  normal return is 0, and a trap prints its name and trap info to stderr and
-  exits 1.
+- `examples/run.zig` is the showcase CLI, built for the host with the `wasm`,
+  `wasm-wasi`, and `cli` modules. Usage:
+  `run <command> [flags] ...` with two subcommands:
+  - `run run [flags] <module.wasm> [-- guest args...]` reads the module,
+    creates `Capabilities` with `initIo`, sets argv to
+    `[basename(module.wasm), ...guest args]`, sets guest env from `--env K=V`
+    (empty by default), adds a read+write preopen for each `--dir PATH` (the
+    guest sees the same path string, resolved from the host's cwd), spawns
+    the instance with the `--fuel`/`--max-pages`/`--max-call-depth`/
+    `--max-values`/`--max-table-elements` limits (defaults 100,000,000 /
+    4096 / 512 / 65536 / 65536), and calls `_start`. Exit status comes from
+    `proc_exit` (`exitCode`), a normal return is 0, and a trap prints
+    `trap: <Name> (function <idx>, offset <off>)` to stderr and exits 1.
+  - `run call [flags] <module.wasm> <export> [-- args...]` binds one host
+    import, `env.log(i32, i32) -> void`, which reads the guest bytes and
+    prints `[guest] <bytes>\n` to stdout, then calls `<export>` with parsed
+    integer or float arguments and prints `result: <valtype> <value>` (or
+    `result[i]: ...` for several results).
 - `test/acceptance/check.zig` is built for the host with the `wasm` module and
   receives the six artifact paths as positional arguments:
   `hello_native args_env_file_native hello_wasm args_env_file_wasm
-  freestanding_wasm run_wasm` (the same set is accepted via `--native-hello`,
+  freestanding_wasm run` (the same set is accepted via `--native-hello`,
   `--native-args`, `--wasm-hello`, `--wasm-args`, `--freestanding`,
-  `--run-wasm`).
+  `--run`).
 
 For `hello` and `args_env_file`, `check` creates two fresh sandbox directories
-under `/tmp` (each with a `scratch/` subdirectory), runs the native binary and
-`run_wasm <wasm> [alpha]` with cwd set to its sandbox and a child environment
-containing `WASM_ACCEPT_ENV=beta`, then compares exit success, stdout bytes,
-and stderr bytes and removes the sandboxes. For `freestanding`, it compiles and
-spawns the module with no imports and default limits and checks the exported
-functions directly. Each case prints `PASS` or `FAIL` (mismatches include the
-escaped byte strings), followed by an `acceptance: N/3 passed` summary; the
-process exits nonzero if any case fails.
+under `/tmp` (each with a `scratch/` subdirectory), runs the native binary
+with a child environment containing `WASM_ACCEPT_ENV=beta`, and runs the
+showcase CLI with cwd set to its sandbox:
+
+```sh
+run run <hello_wasm>
+run run --dir scratch --env WASM_ACCEPT_ENV=beta <args_env_file_wasm> -- alpha
+```
+
+The `run` child gets an empty host environment, so `args_env_file` only sees
+`WASM_ACCEPT_ENV=beta` through `--env`. `check` compares exit success, stdout
+bytes, and stderr bytes and removes the sandboxes. For `freestanding`, it
+compiles and spawns the module with no imports and default limits and checks
+the exported functions directly. Each case prints `PASS` or `FAIL` (mismatches
+include the escaped byte strings), followed by an `acceptance: N/3 passed`
+summary; the process exits nonzero if any case fails.
 
 ## Manual recipes
 
@@ -63,12 +80,15 @@ zig build-exe test/acceptance/src/args_env_file.zig -O ReleaseSmall \
 ```
 
 To run one guest by hand, make a sandbox with a `scratch/` directory, build
-`run_wasm` against the two modules, and invoke it from that directory:
+the showcase CLI (`examples/run.zig`) against the `wasm`, `wasm-wasi`, and
+`cli` modules (or take the binary `zig build acceptance` builds), and invoke
+it from that directory:
 
 ```sh
 mkdir -p /tmp/wasm-scratch/scratch
 cd /tmp/wasm-scratch
-WASM_ACCEPT_ENV=beta /path/to/run_wasm /tmp/wasm-accept/args_env_file.wasm alpha
+/path/to/run run --dir scratch --env WASM_ACCEPT_ENV=beta \
+    /tmp/wasm-accept/args_env_file.wasm -- alpha
 ```
 
 ## Observed facts (Zig 0.17.1)

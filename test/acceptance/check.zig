@@ -1,13 +1,13 @@
 //! Acceptance checker for the `wasm` + `wasm-wasi` modules.
 //!
-//! Takes the guest artifacts and `run_wasm` executable as arguments, either
-//! positionally in the order build.zig passes them:
+//! Takes the guest artifacts and the `examples/run.zig` executable as
+//! arguments, either positionally in the order build.zig passes them:
 //!
 //!   check <hello-native> <args-env-file-native> <hello-wasm>
-//!         <args-env-file-wasm> <freestanding-wasm> <run-wasm>
+//!         <args-env-file-wasm> <freestanding-wasm> <run>
 //!
 //! or with flags (`--native-hello`, `--native-args`, `--wasm-hello`,
-//! `--wasm-args`, `--freestanding`, `--run-wasm`).
+//! `--wasm-args`, `--freestanding`, `--run`).
 //!
 //! Compares the native and wasm runs of `hello` and `args_env_file` (exit
 //! status, stdout, stderr), then exercises the freestanding exports directly.
@@ -22,9 +22,9 @@ const env_value = "beta";
 const guest_arg = "alpha";
 
 const usage =
-    \\usage: check <hello-native> <args-native> <hello-wasm> <args-wasm> <freestanding> <run-wasm>
+    \\usage: check <hello-native> <args-native> <hello-wasm> <args-wasm> <freestanding> <run>
     \\   or: check --native-hello P --native-args P --wasm-hello P --wasm-args P
-    \\              --freestanding P --run-wasm P
+    \\              --freestanding P --run P
     \\
 ;
 
@@ -34,7 +34,7 @@ const Paths = struct {
     wasm_hello: []const u8,
     wasm_args: []const u8,
     freestanding: []const u8,
-    run_wasm: []const u8,
+    run: []const u8,
 };
 
 const Pending = struct {
@@ -43,7 +43,7 @@ const Pending = struct {
     wasm_hello: ?[]const u8 = null,
     wasm_args: ?[]const u8 = null,
     freestanding: ?[]const u8 = null,
-    run_wasm: ?[]const u8 = null,
+    run: ?[]const u8 = null,
 };
 
 const Context = struct {
@@ -145,7 +145,7 @@ pub fn main(init: std.process.Init) !u8 {
         .wasm_hello = try absolutePath(arena, cwd, raw.wasm_hello),
         .wasm_args = try absolutePath(arena, cwd, raw.wasm_args),
         .freestanding = try absolutePath(arena, cwd, raw.freestanding),
-        .run_wasm = try absolutePath(arena, cwd, raw.run_wasm),
+        .run = try absolutePath(arena, cwd, raw.run),
     };
 
     var env: std.process.Environ.Map = .init(gpa);
@@ -173,15 +173,30 @@ pub fn main(init: std.process.Init) !u8 {
     const total = 3;
     var failed: usize = 0;
 
-    if (!try checkOutputCase(&ctx, "hello", paths.native_hello, paths.wasm_hello, &.{})) {
+    const hello_run_argv = [_][]const u8{ paths.run, "run", paths.wasm_hello };
+    // The guest environment and preopen are explicit CLI flags, so the host
+    // environment of `run` does not need `WASM_ACCEPT_ENV`.
+    const args_run_argv = [_][]const u8{
+        paths.run,
+        "run",
+        "--dir",
+        "scratch",
+        "--env",
+        "WASM_ACCEPT_ENV=beta",
+        paths.wasm_args,
+        "--",
+        guest_arg,
+    };
+
+    if (!try checkOutputCase(&ctx, "hello", paths.native_hello, &.{}, &hello_run_argv)) {
         failed += 1;
     }
     if (!try checkOutputCase(
         &ctx,
         "args_env_file",
         paths.native_args,
-        paths.wasm_args,
         &.{guest_arg},
+        &args_run_argv,
     )) {
         failed += 1;
     }
@@ -200,7 +215,7 @@ fn parsePaths(args: []const [:0]const u8) error{BadArgs}!Paths {
             .wasm_hello = args[3],
             .wasm_args = args[4],
             .freestanding = args[5],
-            .run_wasm = args[6],
+            .run = args[6],
         };
     }
 
@@ -221,8 +236,8 @@ fn parsePaths(args: []const [:0]const u8) error{BadArgs}!Paths {
             pending.wasm_args = value;
         } else if (std.mem.eql(u8, flag, "--freestanding")) {
             pending.freestanding = value;
-        } else if (std.mem.eql(u8, flag, "--run-wasm")) {
-            pending.run_wasm = value;
+        } else if (std.mem.eql(u8, flag, "--run")) {
+            pending.run = value;
         } else {
             return error.BadArgs;
         }
@@ -234,7 +249,7 @@ fn parsePaths(args: []const [:0]const u8) error{BadArgs}!Paths {
         .wasm_hello = pending.wasm_hello orelse return error.BadArgs,
         .wasm_args = pending.wasm_args orelse return error.BadArgs,
         .freestanding = pending.freestanding orelse return error.BadArgs,
-        .run_wasm = pending.run_wasm orelse return error.BadArgs,
+        .run = pending.run orelse return error.BadArgs,
     };
 }
 
@@ -271,20 +286,18 @@ fn checkOutputCase(
     ctx: *Context,
     label: []const u8,
     native_path: []const u8,
-    wasm_path: []const u8,
-    guest_args: []const []const u8,
+    native_args: []const []const u8,
+    wasm_argv: []const []const u8,
 ) !bool {
     const native_sandbox = try createSandbox(ctx, "native");
     defer native_sandbox.destroy(ctx);
     const wasm_sandbox = try createSandbox(ctx, "wasm");
     defer wasm_sandbox.destroy(ctx);
 
-    const native_argv = try makeArgv(ctx.arena, &.{native_path}, guest_args);
-    const wasm_argv = try makeArgv(
-        ctx.arena,
-        &.{ ctx.paths.run_wasm, wasm_path },
-        guest_args,
-    );
+    const native_argv = try makeArgv(ctx.arena, &.{native_path}, native_args);
+
+    var wasm_env: std.process.Environ.Map = .init(ctx.gpa);
+    defer wasm_env.deinit();
 
     const native = std.process.run(ctx.gpa, ctx.io, .{
         .argv = native_argv,
@@ -303,7 +316,7 @@ fn checkOutputCase(
     const wasm_run = std.process.run(ctx.gpa, ctx.io, .{
         .argv = wasm_argv,
         .cwd = .{ .path = wasm_sandbox.abs },
-        .environ_map = ctx.env,
+        .environ_map = &wasm_env,
     }) catch |err| {
         try ctx.out.print("FAIL {s}: wasm run failed: {s}\n", .{
             label,

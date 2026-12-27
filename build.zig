@@ -40,6 +40,13 @@ pub fn build(b: *std.Build) void {
     else
         null;
 
+    // `cli` is a lazy dev dependency for the same reason: only the developer
+    // showcase CLI and the acceptance host import it, and a consumer returns
+    // above. On the first configure pass it is not fetched yet,
+    // `dependencyLazy` returns null, and the build runner fetches it and
+    // reruns this script.
+    const cli_dep = b.dependencyLazy("cli", .{ .target = target }) catch null;
+
     const test_step = b.step("test", "Run the unit tests");
 
     const mod_tests = b.addTest(.{ .root_module = mod, .test_runner = test_runner });
@@ -75,11 +82,15 @@ pub fn build(b: *std.Build) void {
 
     // The acceptance build cross-compiles Zig guests to wasm32-wasi and
     // wasm32-freestanding, builds the same WASI programs natively, and runs the
-    // wasm artifacts under `wasm` plus `wasm-wasi` through `run_wasm`. None of
-    // these artifacts are installed.
+    // wasm artifacts under `wasm` plus `wasm-wasi` through the showcase CLI
+    // (`examples/run.zig`). None of these artifacts are installed.
     const acceptance_step = b.step(
         "acceptance",
         "Build the acceptance guests and run them under wasm and wasm-wasi",
+    );
+    const demo_step = b.step(
+        "demo",
+        "Build the CLI showcase examples and run the demo driver",
     );
 
     // Zig's default CPU for wasm32 is lime1; naming it explicitly keeps the
@@ -143,18 +154,26 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    const run_wasm_exe = b.addExecutable(.{
-        .name = "run_wasm",
+    // Showcase guests: `escape` is a WASI command module, and `plugin` is a
+    // freestanding module with no entry point whose exports `-rdynamic` keeps.
+    const escape_wasm = b.addExecutable(.{
+        .name = "escape",
         .root_module = b.createModule(.{
-            .root_source_file = b.path("test/acceptance/run_wasm.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{
-                .{ .name = "wasm", .module = mod },
-                .{ .name = "wasm-wasi", .module = wasi },
-            },
+            .root_source_file = b.path("examples/escape.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
         }),
     });
+    const plugin_wasm = b.addExecutable(.{
+        .name = "plugin",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/plugin.zig"),
+            .target = freestanding_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    plugin_wasm.entry = .disabled;
+    plugin_wasm.rdynamic = true;
 
     const check_exe = b.addExecutable(.{
         .name = "check",
@@ -172,8 +191,50 @@ pub fn build(b: *std.Build) void {
     run_check.addFileArg(hello_wasm.getEmittedBin());
     run_check.addFileArg(args_env_file_wasm.getEmittedBin());
     run_check.addFileArg(freestanding_wasm.getEmittedBin());
-    run_check.addFileArg(run_wasm_exe.getEmittedBin());
-    acceptance_step.dependOn(&run_check.step);
+
+    // Everything that imports `cli` stays inside this block: on the first
+    // configure pass the lazy dependency is null, the runner fetches it, and
+    // reruns this script. The showcase CLI (`examples/run.zig`) is shared by
+    // the acceptance driver and the demo.
+    if (cli_dep) |dep| {
+        const run_exe = b.addExecutable(.{
+            .name = "run",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/run.zig"),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "wasm", .module = mod },
+                    .{ .name = "wasm-wasi", .module = wasi },
+                    .{ .name = "cli", .module = dep.module("cli") },
+                },
+            }),
+        });
+
+        run_check.addFileArg(run_exe.getEmittedBin());
+        acceptance_step.dependOn(&run_check.step);
+
+        const demo_exe = b.addExecutable(.{
+            .name = "demo",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("examples/demo.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        const run_demo = b.addRunArtifact(demo_exe);
+        run_demo.setCwd(b.path("."));
+        run_demo.addFileArg(run_exe.getEmittedBin());
+        run_demo.addFileArg(hello_wasm.getEmittedBin());
+        run_demo.addFileArg(args_env_file_wasm.getEmittedBin());
+        run_demo.addFileArg(escape_wasm.getEmittedBin());
+        run_demo.addFileArg(plugin_wasm.getEmittedBin());
+        // The driver prints sections and PASS lines, so inherit stdio to keep
+        // the showcase output visible in `zig build demo`.
+        run_demo.stdio = .inherit;
+        run_demo.has_side_effects = true;
+        demo_step.dependOn(&run_demo.step);
+    }
 
     // The benchmarks run through testingx's Go-style benchmark engine. The
     // bench module is always `.fast`, whatever -Doptimize says: testingx keeps

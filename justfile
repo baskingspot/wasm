@@ -20,6 +20,11 @@ wast *ARGS:
 acceptance:
     zig build acceptance --summary all
 
+[doc("Run the CLI showcase: examples/run.zig over the demo guests, checked by examples/demo.zig")]
+[group("demo")]
+demo:
+    zig build demo
+
 [doc("Run the interpreter benchmarks through testingx's Go benchmark engine; args pass through: just bench --benchtime=250ms --filter=Numeric. The numbers are not claims")]
 [group("bench")]
 bench *ARGS:
@@ -34,7 +39,7 @@ fuzz *ARGS:
 [group("lint")]
 lint:
     ziglint
-    ziglint fmt --check src test bench build.zig
+    ziglint fmt --check src test bench examples build.zig
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md CHANGELOG.md test/acceptance/README.md docs/slop .github
     actionlint
@@ -44,11 +49,11 @@ lint:
 [doc("Format everything lint checks")]
 [group("lint")]
 fmt:
-    ziglint fmt src test bench build.zig
+    ziglint fmt src test bench examples build.zig
     nix fmt
     oxfmt README.md AGENTS.md CHANGELOG.md test/acceptance/README.md docs/slop .github
     just --fmt
 
-[doc("Everything CI runs: the tests, conformance, acceptance, and lint")]
+[doc("Everything CI runs: the tests, conformance, acceptance, demo, and lint")]
 [group("ci")]
-ci: test wast acceptance lint
+ci: test wast acceptance demo lint
