@@ -32,7 +32,7 @@ src/Trap.zig, Value.zig, Import.zig, Call.zig   (root contract types)
 src/RawModule.zig, Decoder.zig                   -> RawModule (borrows bytes)
 src/Instr.zig, Validated.zig, Validator.zig      -> ValidatedFn (owns Instr[])
 src/Memory.zig, Table.zig, Global.zig            -> store objects
-src/Interpreter.zig, Numeric.zig                 -> executes on *Instance
+src/Interpreter.zig, numeric.zig                 -> executes on *Instance
 src/Instance.zig, Module.zig, root.zig           -> public surface
 src/wasi/{root,Capabilities,Fd,Preview1}.zig     -> wasm-wasi module
 test/wast/*, test/acceptance/*, bench/*        -> developer only
@@ -227,7 +227,12 @@ pub const MemArg = struct { offset: u32, align: u32 }; // align is log2, validat
 
 `Target.height` is operand-stack height relative to the frame's operand base
 (`frame.base + frame.local_count + height`); `arity` is the label's value count
-copied down on the branch. `br`/`br_if`/`if`/`else` carry a `target` index;
+copied down on the branch. A branch to the outermost function label uses
+`pc = fn.code.len`, `height = 0`, `arity = result_count`; the interpreter
+returns when `pc >= fn.code.len`. Target `pc` values are instruction indices;
+a block/if label lands on the instruction after its matching `end`, and a loop
+label lands on its first body instruction with `height` equal to the stack
+height before its params. `br`/`br_if`/`if`/`else` carry a `target` index;
 `if`'s target is the false path (else body or after `end`), `else`'s target is
 after its `end`, `loop`'s branch target pc is the body start with `height` =
 loop base and `arity` = loop params. `br_table` stores its entries in
@@ -256,7 +261,7 @@ ref_null, ref_func: u32 }`; `ElemExpr = union(enum) { null_ref, func: u32, globa
 and `func_names: []const ?[]const u8` from the name section's function-name
 subsection (duplicate/invalid subsections are ignored, never fatal).
 
-## Instance and runtime (`Instance.zig`, `Interpreter.zig`, `Numeric.zig`)
+## Instance and runtime (`Instance.zig`, `Interpreter.zig`, `numeric.zig`)
 
 `Instance` owns everything it allocates from the spawn `gpa`; `deinit` frees
 it. It borrows `module` for its lifetime (documented: instance must not outlive
@@ -328,7 +333,7 @@ comparisons follow IEEE (`ne` true on NaN). Trapping truncations trap
 `InvalidConversionToInteger` on NaN or out-of-range; saturating variants
 saturate. Integer div/rem precheck zero (`IntegerDivideByZero`) and
 `INT_MIN / -1` (`IntegerOverflow`); shifts mask the count mod 32/64; arithmetic
-wraps. Numeric ops live in `Numeric.zig` as pure functions on bits so they are
+wraps. Numeric ops live in `numeric.zig` as pure functions on bits so they are
 tested without the interpreter.
 
 A host trap records `TrapInfo{ function = current frame func, offset = call
@@ -503,7 +508,7 @@ land. Changes to this contract go through `docs/slop/architecture.md` first.
 | decoder | `src/RawModule.zig`, `src/Decoder.zig` |
 | validator | `src/Instr.zig`, `src/Validated.zig`, `src/Validator.zig` |
 | instance | `src/Memory.zig`, `src/Table.zig`, `src/Global.zig`, `src/Instance.zig` |
-| interpreter | `src/Numeric.zig`, `src/Interpreter.zig`, `bench/fuel.zig` |
+| interpreter | `src/numeric.zig`, `src/Interpreter.zig`, `bench/fuel.zig` |
 | embedding API | `src/root.zig`, `src/Trap.zig`, `src/Value.zig`, `src/Import.zig`, `src/Call.zig`, `src/Module.zig`, `src/Name.zig`, `test/fuzz/`, `build.zig` |
 | WASI host | `src/wasi/root.zig`, `src/wasi/Capabilities.zig`, `src/wasi/Fd.zig`, `src/wasi/Preview1.zig`, `test/acceptance/` |
 | WAST runner | `test/wast/`, `docs/slop/wast-skip.txt`, `justfile`, `test/testsuite/` |
