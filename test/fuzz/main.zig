@@ -1329,7 +1329,10 @@ const ImportBundle = struct {
 
     fn deinit(self: *ImportBundle) void {
         const gpa = self.gpa;
-        for (self.globals) |global| gpa.destroy(global);
+        for (self.globals) |global| {
+            global.deinit();
+            gpa.destroy(global);
+        }
         for (self.memories) |memory| {
             memory.deinit();
             gpa.destroy(memory);
@@ -1375,7 +1378,10 @@ fn buildImports(gpa: std.mem.Allocator, module: *const wasm.Module) !ImportBundl
     var mi: usize = 0;
     var ti: usize = 0;
     errdefer {
-        for (globals[0..gi]) |global| gpa.destroy(global);
+        for (globals[0..gi]) |global| {
+            global.deinit();
+            gpa.destroy(global);
+        }
         for (memories[0..mi]) |memory| {
             memory.deinit();
             gpa.destroy(memory);

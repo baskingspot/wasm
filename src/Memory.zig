@@ -16,6 +16,9 @@ pub const page_size: u32 = 64 * 1024;
 bytes: []u8,
 pages: u32,
 max_pages: u32,
+/// Creating Core for instance-defined memories; null for host-created
+/// memories and preserved as-is when imported.
+owner: ?*anyopaque = null,
 gpa: Allocator,
 
 const Range = struct {
@@ -32,7 +35,13 @@ pub fn init(gpa: Allocator, pages: u32, max_pages: u32) error{OutOfMemory}!Memor
     const bytes = try gpa.alloc(u8, byte_len);
     // Guest memory starts zeroed; the buffer never holds secrets.
     @memset(bytes, 0);
-    return .{ .bytes = bytes, .pages = pages, .max_pages = max_pages, .gpa = gpa };
+    return .{
+        .bytes = bytes,
+        .pages = pages,
+        .max_pages = max_pages,
+        .owner = null,
+        .gpa = gpa,
+    };
 }
 
 pub fn deinit(self: *Memory) void {

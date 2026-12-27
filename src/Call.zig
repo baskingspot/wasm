@@ -18,6 +18,8 @@ func_type: *const FuncType,
 arg_values: []const Value,
 result_values: [max_results]Value = undefined,
 result_len: u8 = 0,
+/// Bit i is set once `setResult(i, ...)` has been called.
+written: u32 = 0,
 mem: ?*Memory = null,
 ctx: ?*anyopaque = null,
 exit_slot: ?*?u32 = null,
@@ -84,9 +86,25 @@ pub fn setResult(self: *Call, i: u32, value: Value) void {
     assert(i < self.resultCount());
     assert(value.valtype() == self.resultType(i));
     self.result_values[i] = value;
+    self.written |= @as(u32, 1) << @intCast(i);
     self.result_len = @max(self.result_len, @as(u8, @intCast(i + 1)));
 }
 
+/// True once every declared result slot has been written via `setResult`.
+pub fn complete(self: *const Call) bool {
+    const count = self.resultCount();
+    if (count == 0) return true;
+    const mask: u32 = if (count >= 32)
+        std.math.maxInt(u32)
+    else
+        (@as(u32, 1) << @intCast(count)) - 1;
+    return (self.written & mask) == mask;
+}
+
+/// Returns the written prefix of the result buffer. Entries are seeded with
+/// type-correct zero values in `init`, so any returned slice is always safe to
+/// inspect; callers should check `complete()` before trusting all declared
+/// results were provided.
 pub fn results(self: *const Call) []const Value {
     return self.result_values[0..self.result_len];
 }
@@ -138,9 +156,20 @@ test "args and results follow the function type" {
     // No result written yet: results() is empty rather than exposing slots.
     var fresh: Call = .init(&func_type, &arg_list, null, null, null);
     try testing.expectEqual(@as(usize, 0), fresh.results().len);
+    try testing.expect(!fresh.complete());
     fresh.setResult(0, .{ .i64 = 5 });
     try testing.expectEqual(@as(usize, 1), fresh.results().len);
     try testing.expectEqual(@as(i64, 5), fresh.results()[0].i64);
+    try testing.expect(!fresh.complete());
+
+    // Writing a later slot without the earlier slot is still incomplete.
+    var gap: Call = .init(&func_type, &arg_list, null, null, null);
+    gap.setResult(1, .{ .funcref = null });
+    try testing.expect(!gap.complete());
+    try testing.expectEqual(@as(usize, 2), gap.results().len);
+    try testing.expectEqual(@as(i64, 0), gap.results()[0].i64);
+    gap.setResult(0, .{ .i64 = 1 });
+    try testing.expect(gap.complete());
 }
 
 test "memory context and exit slot" {

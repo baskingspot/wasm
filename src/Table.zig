@@ -54,8 +54,9 @@ pub fn init(gpa: Allocator, initial_size: u32, max_elements: u32) error{OutOfMem
 }
 
 pub fn deinit(self: *Table) void {
+    const external = self.owner == null;
     for (self.entries) |handle| {
-        if (self.tracks(handle)) Funcref.release(handle);
+        if (self.tracks(handle)) Funcref.release(handle, external);
     }
     self.gpa.free(self.entries);
     self.* = undefined;
@@ -79,10 +80,11 @@ pub fn get(self: *const Table, i: u32) Error!u64 {
 
 pub fn set(self: *Table, i: u32, val: u64) Error!void {
     const range = self.checkedRange(i, 1) orelse return error.TableOutOfBounds;
-    if (self.tracks(val)) Funcref.retain(val);
+    const external = self.owner == null;
+    if (self.tracks(val)) Funcref.retain(val, external);
     const old = self.entries[range.start];
     self.entries[range.start] = val;
-    if (self.tracks(old)) Funcref.release(old);
+    if (self.tracks(old)) Funcref.release(old, external);
 }
 
 /// Returns the previous element count, or -1 at the cap or on allocation
@@ -104,13 +106,14 @@ pub fn grow(self: *Table, delta: u32) i32 {
 pub fn fill(self: *Table, start: u32, val: u64, count: u32) Error!void {
     const range = self.checkedRange(start, count) orelse return error.TableOutOfBounds;
     const slice = self.entries[range.start..range.stop];
+    const external = self.owner == null;
     // Retain every new occurrence before releasing any old one so filling a
     // range with a handle already in it cannot drop the last reference.
     if (self.tracks(val)) {
-        for (0..slice.len) |_| Funcref.retain(val);
+        for (0..slice.len) |_| Funcref.retain(val, external);
     }
     for (slice) |old| {
-        if (self.tracks(old)) Funcref.release(old);
+        if (self.tracks(old)) Funcref.release(old, external);
     }
     @memset(slice, val);
 }
@@ -130,11 +133,12 @@ pub fn copyFrom(dest: *Table, src: *const Table, dst: u32, src_off: u32, count: 
     const dst_range = dest.checkedRange(dst, count) orelse return error.TableOutOfBounds;
     const source = src.entries[src_range.start..src_range.stop];
     const destination = dest.entries[dst_range.start..dst_range.stop];
+    const external = dest.owner == null;
     for (source) |handle| {
-        if (dest.tracks(handle)) Funcref.retain(handle);
+        if (dest.tracks(handle)) Funcref.retain(handle, external);
     }
     for (destination) |handle| {
-        if (dest.tracks(handle)) Funcref.release(handle);
+        if (dest.tracks(handle)) Funcref.release(handle, external);
     }
     @memmove(destination, source);
 }
@@ -253,12 +257,14 @@ const RefProbe = struct {
     releases: u32 = 0,
 };
 
-fn probeRetain(context: *anyopaque) void {
+fn probeRetain(context: *anyopaque, external: bool) void {
+    _ = external;
     const probe: *RefProbe = @ptrCast(@alignCast(context));
     probe.retains += 1;
 }
 
-fn probeRelease(context: *anyopaque) void {
+fn probeRelease(context: *anyopaque, external: bool) void {
+    _ = external;
     const probe: *RefProbe = @ptrCast(@alignCast(context));
     probe.releases += 1;
 }

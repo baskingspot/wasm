@@ -59,7 +59,7 @@ pub fn initSlot(
 /// Releases a stored owned funcref handle and invalidates the global. Host
 /// globals must call this before discarding the struct.
 pub fn deinit(self: *Global) void {
-    if (self.tracks(self.slot)) Funcref.release(self.slot);
+    if (self.tracks(self.slot)) Funcref.release(self.slot, self.owner == null);
     self.* = undefined;
 }
 
@@ -82,10 +82,11 @@ pub fn getSlot(self: *const Global) u64 {
 /// is retained before the old one is released so storing the same handle is
 /// safe.
 pub fn setSlot(self: *Global, slot: u64) void {
-    if (self.tracks(slot)) Funcref.retain(slot);
+    const external = self.owner == null;
+    if (self.tracks(slot)) Funcref.retain(slot, external);
     const old = self.slot;
     self.slot = slot;
-    if (self.tracks(old)) Funcref.release(old);
+    if (self.tracks(old)) Funcref.release(old, external);
 }
 
 pub fn getValue(self: *const Global) Value {
@@ -174,12 +175,14 @@ const RefProbe = struct {
     releases: u32 = 0,
 };
 
-fn probeRetain(context: *anyopaque) void {
+fn probeRetain(context: *anyopaque, external: bool) void {
+    _ = external;
     const probe: *RefProbe = @ptrCast(@alignCast(context));
     probe.retains += 1;
 }
 
-fn probeRelease(context: *anyopaque) void {
+fn probeRelease(context: *anyopaque, external: bool) void {
+    _ = external;
     const probe: *RefProbe = @ptrCast(@alignCast(context));
     probe.releases += 1;
 }

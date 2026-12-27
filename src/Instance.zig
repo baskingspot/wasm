@@ -116,16 +116,136 @@ pub const WasmResolved = struct {
     func_type: FuncType,
 };
 
-const core_ops: Funcref.Ops = .{ .retain = &coreRetainOpaque, .release = &coreReleaseOpaque };
+var live_cores: ?*Core = null;
+var in_gc: bool = false;
 
-fn coreRetainOpaque(context: *anyopaque) void {
-    const core: *Core = @ptrCast(@alignCast(context));
-    core.retainRef();
+fn registerCore(core: *Core) void {
+    core.gc_prev = null;
+    core.gc_next = live_cores;
+    if (live_cores) |head| head.gc_prev = core;
+    live_cores = core;
 }
 
-fn coreReleaseOpaque(context: *anyopaque) void {
+fn unregisterCore(core: *Core) void {
+    if (core.gc_prev) |prev| prev.gc_next = core.gc_next else live_cores = core.gc_next;
+    if (core.gc_next) |next| next.gc_prev = core.gc_prev;
+    core.gc_prev = null;
+    core.gc_next = null;
+}
+
+fn handleOwnerCore(handle: u64) ?*Core {
+    const owner_ptr = Funcref.owner(handle) orelse return null;
+    return @ptrCast(@alignCast(owner_ptr));
+}
+
+fn gcEnqueue(head: *?*Core, tail: *?*Core, core: *Core) void {
+    if (core.destroying or core.gc_mark) return;
+    core.gc_mark = true;
+    core.gc_queue_next = null;
+    if (tail.*) |last| last.gc_queue_next = core else head.* = core;
+    tail.* = core;
+}
+
+fn gcEnqueueCoreEdges(head: *?*Core, tail: *?*Core, core: *Core) void {
+    for (core.retained_imports.items) |target| gcEnqueue(head, tail, target);
+    const raw = &core.module.raw;
+    const tstart: usize = @intCast(importCount(raw, .table));
+    for (0..raw.tables.len) |i| {
+        const table = core.tables[tstart + i];
+        for (table.entries) |handle| {
+            if (handleOwnerCore(handle)) |target| gcEnqueue(head, tail, target);
+        }
+    }
+    const gstart: usize = @intCast(importCount(raw, .global));
+    for (0..raw.globals.len) |i| {
+        const global = core.globals[gstart + i];
+        if (global.valtype != .funcref) continue;
+        if (handleOwnerCore(global.getSlot())) |target| gcEnqueue(head, tail, target);
+    }
+}
+
+/// Sweeps unreachable internal Core cycles. Roots are Cores with at least one
+/// external reference (a live Instance or a host-owned table/global handle).
+fn collectUnreachable() void {
+    in_gc = true;
+    defer in_gc = false;
+
+    var core = live_cores;
+    while (core) |current| : (core = current.gc_next) current.gc_mark = false;
+
+    var head: ?*Core = null;
+    var tail: ?*Core = null;
+    core = live_cores;
+    while (core) |current| : (core = current.gc_next) {
+        if (current.external_refs > 0) gcEnqueue(&head, &tail, current);
+    }
+    while (head) |current| {
+        head = current.gc_queue_next;
+        current.gc_queue_next = null;
+        gcEnqueueCoreEdges(&head, &tail, current);
+    }
+
+    var has_collect = false;
+    core = live_cores;
+    while (core) |current| : (core = current.gc_next) {
+        if (!current.gc_mark) {
+            current.gc_collecting = true;
+            has_collect = true;
+        }
+    }
+    if (!has_collect) return;
+
+    // Remove edges between collected Cores before any is freed so neither
+    // their table/global deinits nor retained import lists touch dead memory.
+    core = live_cores;
+    while (core) |current| : (core = current.gc_next) {
+        if (!current.gc_collecting) continue;
+        var kept: usize = 0;
+        for (current.retained_imports.items) |target| {
+            if (!target.gc_collecting) {
+                current.retained_imports.items[kept] = target;
+                kept += 1;
+            }
+        }
+        current.retained_imports.shrinkRetainingCapacity(kept);
+        const raw = &current.module.raw;
+        const tstart: usize = @intCast(importCount(raw, .table));
+        for (0..raw.tables.len) |i| {
+            const table = current.tables[tstart + i];
+            for (table.entries) |*entry| {
+                if (handleOwnerCore(entry.*)) |target| {
+                    if (target.gc_collecting) entry.* = 0;
+                }
+            }
+        }
+        const gstart: usize = @intCast(importCount(raw, .global));
+        for (0..raw.globals.len) |i| {
+            const global = current.globals[gstart + i];
+            if (global.valtype != .funcref) continue;
+            if (handleOwnerCore(global.getSlot())) |target| {
+                if (target.gc_collecting) global.slot = 0;
+            }
+        }
+    }
+
+    core = live_cores;
+    while (core) |current| {
+        const next = current.gc_next;
+        if (current.gc_collecting) current.destroy();
+        core = next;
+    }
+}
+
+const core_ops: Funcref.Ops = .{ .retain = &coreRetainOpaque, .release = &coreReleaseOpaque };
+
+fn coreRetainOpaque(context: *anyopaque, external: bool) void {
     const core: *Core = @ptrCast(@alignCast(context));
-    core.releaseRef();
+    if (external) core.retainExternal() else core.retainRef();
+}
+
+fn coreReleaseOpaque(context: *anyopaque, external: bool) void {
+    const core: *Core = @ptrCast(@alignCast(context));
+    if (external) core.releaseExternal() else core.releaseRef();
 }
 
 /// Stable per-instance link state shared with owned funcref handles.
@@ -142,7 +262,6 @@ pub const Core = struct {
     owned_module: ?*Module = null,
     gpa: Allocator,
     limits: Limits,
-    refs: u32 = 1,
     fuel_remaining: u64,
     memory_ptr: ?*Memory,
     tables: []*Table,
@@ -151,15 +270,50 @@ pub const Core = struct {
     funcrefs: []Funcref.Obj,
     data_dropped: []bool,
     elem_dropped: []bool,
+    /// Provider Cores retained for imported tables/globals/memories and
+    /// wasm-function bindings. Released in `destroy` after own resources.
+    retained_imports: std.ArrayList(*Core) = .empty,
+    refs: u32 = 1,
+    /// References rooted outside the Core graph: the Instance and host-owned
+    /// tables/globals. A Core with `external_refs == 0` is only reachable
+    /// through internal edges and may be collected when in a cycle.
+    external_refs: u32 = 1,
+    destroying: bool = false,
+    gc_prev: ?*Core = null,
+    gc_next: ?*Core = null,
+    gc_mark: bool = false,
+    gc_queue_next: ?*Core = null,
+    gc_collecting: bool = false,
 
     pub fn retainRef(self: *Core) void {
+        if (self.destroying) return;
         self.refs += 1;
     }
 
+    pub fn retainExternal(self: *Core) void {
+        if (self.destroying) return;
+        self.refs += 1;
+        self.external_refs += 1;
+    }
+
     pub fn releaseRef(self: *Core) void {
+        if (self.destroying) return;
         assert(self.refs > 0);
         self.refs -= 1;
         if (self.refs == 0) self.destroy();
+    }
+
+    pub fn releaseExternal(self: *Core) void {
+        if (self.destroying) return;
+        assert(self.refs > 0);
+        assert(self.external_refs > 0);
+        self.refs -= 1;
+        self.external_refs -= 1;
+        if (self.refs == 0) {
+            self.destroy();
+            return;
+        }
+        if (self.external_refs == 0 and !in_gc) collectUnreachable();
     }
 
     /// Makes sure `module` points at a Core-owned copy so the Core can outlive
@@ -177,6 +331,8 @@ pub const Core = struct {
     }
 
     fn destroy(self: *Core) void {
+        if (self.destroying) return;
+        self.destroying = true;
         const gpa = self.gpa;
         const raw = &self.module.raw;
 
@@ -202,6 +358,8 @@ pub const Core = struct {
             table.deinit();
             gpa.destroy(table);
         }
+        for (self.retained_imports.items) |target| target.releaseRef();
+        self.retained_imports.deinit(gpa);
         gpa.free(self.funcs);
         gpa.free(self.tables);
         gpa.free(self.globals);
@@ -213,6 +371,7 @@ pub const Core = struct {
             gpa.destroy(module);
             self.owned_module = null;
         }
+        unregisterCore(self);
         gpa.destroy(self);
     }
 
@@ -362,7 +521,7 @@ fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
                 return;
             }
         }
-        core.releaseRef();
+        core.releaseExternal();
         return;
     }
 
@@ -390,7 +549,11 @@ fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
             gpa.destroy(global);
         }
     }
-    if (state.core) |core| gpa.destroy(core);
+    if (state.core) |core| {
+        for (core.retained_imports.items) |target| target.releaseRef();
+        core.retained_imports.deinit(core.gpa);
+        gpa.destroy(core);
+    }
     if (state.funcrefs) |buf| gpa.free(buf);
     if (state.globals) |buf| gpa.free(buf);
     if (state.tables) |buf| gpa.free(buf);
@@ -430,7 +593,6 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .owned_module = null,
         .gpa = gpa,
         .limits = limits,
-        .refs = 1,
         .fuel_remaining = limits.fuel,
         .memory_ptr = null,
         .tables = tables,
@@ -439,6 +601,9 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .funcrefs = funcrefs,
         .data_dropped = &.{},
         .elem_dropped = &.{},
+        .retained_imports = .empty,
+        .refs = 1,
+        .external_refs = 1,
     };
     for (funcrefs, 0..) |*slot, i| {
         slot.* = .{
@@ -492,6 +657,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
     core.data_dropped = data_dropped;
     core.elem_dropped = elem_dropped;
     state.core_ready = true;
+    registerCore(core);
 
     try inst.initSegments(raw, diagnostics);
 
@@ -538,7 +704,7 @@ pub fn deinit(self: *Instance) void {
             return;
         }
     }
-    core.releaseRef();
+    core.releaseExternal();
     self.* = undefined;
 }
 
@@ -757,8 +923,8 @@ pub fn invokeHostIn(
         self.abort();
         return;
     }
+    if (!view.complete()) return error.HostTrap;
     const result_values = view.results();
-    if (result_values.len != ftype.results.len) return error.HostTrap;
     for (result_values, 0..) |value, i| {
         self.values[@as(usize, base) + i] =
             owner.valueToSlot(value) catch return error.HostTrap;
@@ -801,8 +967,8 @@ fn invokeTopLevelHost(self: *Instance, resolved: HostResolved) Trap!void {
     );
     try resolved.binding.function(&view);
     if (self.exit_code != null) return;
+    if (!view.complete()) return error.HostTrap;
     const result_values = view.results();
-    if (result_values.len != ftype.results.len) return error.HostTrap;
     for (result_values, 0..) |value, i| {
         self.values[i] = owner.valueToSlot(value) catch return error.HostTrap;
     }
@@ -836,6 +1002,18 @@ fn abort(self: *Instance) void {
     self.sp = 0;
 }
 
+fn retainImportCore(self: *Instance, target: *Core) SpawnError!void {
+    if (target == self.core) return;
+    try self.core.retained_imports.append(self.gpa, target);
+    target.retainRef();
+}
+
+fn retainImportOwner(self: *Instance, owner: ?*anyopaque) SpawnError!void {
+    const raw_owner = owner orelse return;
+    const target: *Core = @ptrCast(@alignCast(raw_owner));
+    return self.retainImportCore(target);
+}
+
 fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) SpawnError!void {
     const diagnostics = options.diagnostics;
     var func_i: usize = 0;
@@ -860,6 +1038,7 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
                     if (!actual.eql(declared)) {
                         return linkFail(entry, diagnostics, error.ImportTypeMismatch);
                     }
+                    try self.retainImportCore(target);
                     self.funcs[func_i] = .{ .foreign = .{
                         .core = target,
                         .func_index = wasm_func.func_index,
@@ -887,6 +1066,7 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
                 if (global.valtype != declared.valtype or mutable != declared.mutable) {
                     return linkFail(entry, diagnostics, error.ImportTypeMismatch);
                 }
+                try self.retainImportOwner(global.owner);
                 self.globals[global_i] = global;
                 global_i += 1;
             },
@@ -899,6 +1079,7 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
                 if (table.size() > self.limits.max_table_elements) {
                     return linkFail(entry, diagnostics, error.TableLimitExceeded);
                 }
+                try self.retainImportOwner(table.owner);
                 self.tables[table_i] = table;
                 table_i += 1;
             },
@@ -911,6 +1092,7 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
                 if (provided.sizePages() > self.limits.max_pages) {
                     return linkFail(entry, diagnostics, error.MemoryLimitExceeded);
                 }
+                try self.retainImportOwner(provided.owner);
                 self.memory_ptr = provided;
             },
         }
@@ -957,6 +1139,7 @@ fn initDefinedMemory(
         self.gpa.destroy(owned);
         return err;
     };
+    owned.owner = @ptrCast(self.core);
     self.memory_ptr = owned;
 }
 
@@ -2468,4 +2651,234 @@ test "cross-instance call enforces callee max_call_depth" {
     var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &imports });
     defer a.deinit();
     try testing.expectError(error.CallDepthExhausted, a.call("run", .{}));
+}
+
+/// Provider module defining an exported table of one function returning 55.
+fn buildTableProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.funcSection(&.{0});
+    const table_sec = [_]u8{ 0x01, 0x70, 0x00, 0x01 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{.{ .name = "tab", .kind = 1, .index = 0 }});
+    const elem_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 0x00 };
+    w.section(9, &elem_sec);
+    const body = [_]u8{ 0, 0x41, 55, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Provider module defining an exported memory with byte 'Z' at offset 0.
+fn buildMemoryProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    const memory_sec = [_]u8{ 0x01, 0x00, 0x01 };
+    w.section(5, &memory_sec);
+    w.exportSection(&.{.{ .name = "mem", .kind = 2, .index = 0 }});
+    const data_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x01, 'Z' };
+    w.section(11, &data_sec);
+}
+
+/// Consumer module importing a memory and exporting `load()` returning byte 0.
+fn buildMemoryLoadConsumer(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("mem");
+    imports.byte(0x02);
+    imports.byte(0x00);
+    imports.leb(1);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "load", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x41, 0, 0x2d, 0, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Provider module exporting `f()` returning 33.
+fn buildI32Provider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "f", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x41, 33, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Consumer module importing an i32-returning function and exporting `run`
+/// that calls it directly.
+fn buildI32ImportCaller(
+    gpa: Allocator,
+    w: *TestWasm,
+    module: []const u8,
+    field: []const u8,
+) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name(module);
+    imports.name(field);
+    imports.byte(0x00);
+    imports.leb(0);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "run", .kind = 0, .index = 1 }});
+    const body = [_]u8{ 0, 0x10, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Consumer importing a two-i32-result host function and exporting `run`.
+fn buildPairResultCaller(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x02\x7f\x7f"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("pair");
+    imports.byte(0x00);
+    imports.leb(0);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "run", .kind = 0, .index = 1 }});
+    const body = [_]u8{ 0, 0x10, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+fn hostSetFirst(view: *Call) Trap!void {
+    view.setResult(0, .{ .i32 = 1 });
+}
+
+fn hostSetSecond(view: *Call) Trap!void {
+    view.setResult(1, .{ .i32 = 2 });
+}
+
+fn hostSetBoth(view: *Call) Trap!void {
+    view.setResult(1, .{ .i32 = 2 });
+    view.setResult(0, .{ .i32 = 1 });
+}
+
+test "imported defined table survives provider instance deinit" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildTableProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    var a: Instance = try .spawn(gpa, &module_a, .{});
+    const shared_table = a.exportTable("tab").?;
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_b.deinit();
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = shared_table }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &imports });
+    defer b.deinit();
+
+    a.deinit();
+    module_a.deinit();
+    try testing.expectEqual(@as(i32, 55), (try b.call("call", .{0})).single().i32);
+}
+
+test "imported defined global survives provider instance deinit" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildFuncrefGlobalProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    var a: Instance = try .spawn(gpa, &module_a, .{});
+    const shared_global = a.exportGlobal("g").?;
+
+    var consumer_wire: TestWasm = undefined;
+    defer consumer_wire.deinit();
+    try buildFuncrefGlobalConsumer(gpa, &consumer_wire);
+    var module_b: Module = try .compile(gpa, consumer_wire.list.items, .{});
+    defer module_b.deinit();
+    const imports = [_]Import{.{ .module = "env", .name = "g", .global = shared_global }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &imports });
+    defer b.deinit();
+
+    a.deinit();
+    module_a.deinit();
+    try testing.expectEqual(@as(i32, 42), (try b.call("call", .{})).single().i32);
+}
+
+test "imported defined memory survives provider instance deinit" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildMemoryProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    var a: Instance = try .spawn(gpa, &module_a, .{});
+    const shared_memory = a.exportMemory("mem").?;
+
+    var consumer_wire: TestWasm = undefined;
+    defer consumer_wire.deinit();
+    try buildMemoryLoadConsumer(gpa, &consumer_wire);
+    var module_b: Module = try .compile(gpa, consumer_wire.list.items, .{});
+    defer module_b.deinit();
+    const imports = [_]Import{.{ .module = "env", .name = "mem", .memory = shared_memory }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &imports });
+    defer b.deinit();
+
+    a.deinit();
+    module_a.deinit();
+    try testing.expectEqual(@as(i32, 'Z'), (try b.call("load", .{})).single().i32);
+}
+
+test "imported wasm function survives provider instance deinit" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildI32Provider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    var a: Instance = try .spawn(gpa, &module_a, .{});
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildI32ImportCaller(gpa, &caller_wire, "A", "f");
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_b.deinit();
+    const imports = [_]Import{.{
+        .module = "A",
+        .name = "f",
+        .wasm_func = .{ .target = @ptrCast(a.core), .func_index = 0 },
+    }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &imports });
+    defer b.deinit();
+
+    a.deinit();
+    module_a.deinit();
+    try testing.expectEqual(@as(i32, 33), (try b.call("run", .{})).single().i32);
+}
+
+test "host must write every result slot" {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildPairResultCaller(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+
+    const first = [_]Import{.{ .module = "env", .name = "pair", .func = &hostSetFirst }};
+    var a: Instance = try .spawn(gpa, &module, .{ .imports = &first });
+    defer a.deinit();
+    try testing.expectError(error.HostTrap, a.call("run", .{}));
+
+    const second = [_]Import{.{ .module = "env", .name = "pair", .func = &hostSetSecond }};
+    var b: Instance = try .spawn(gpa, &module, .{ .imports = &second });
+    defer b.deinit();
+    try testing.expectError(error.HostTrap, b.call("run", .{}));
+
+    const both = [_]Import{.{ .module = "env", .name = "pair", .func = &hostSetBoth }};
+    var c: Instance = try .spawn(gpa, &module, .{ .imports = &both });
+    defer c.deinit();
+    const results = try c.call("run", .{});
+    try testing.expectEqual(@as(usize, 2), results.slice().len);
+    try testing.expectEqual(@as(i32, 1), results.get(0).i32);
+    try testing.expectEqual(@as(i32, 2), results.get(1).i32);
 }

@@ -17,8 +17,10 @@ pub const Handle = u64;
 /// Retain/release hooks supplied by the owning instance so tables and globals
 /// can keep a Core alive without importing Instance.
 pub const Ops = struct {
-    retain: *const fn (context: *anyopaque) void,
-    release: *const fn (context: *anyopaque) void,
+    /// `external` is true for roots owned outside any Core (instances and
+    /// host-created tables/globals) and false for Core-owned references.
+    retain: *const fn (context: *anyopaque, external: bool) void,
+    release: *const fn (context: *anyopaque, external: bool) void,
 };
 
 pub const Obj = struct {
@@ -69,18 +71,18 @@ pub fn owner(handle: Handle) ?*anyopaque {
     return object.instance;
 }
 
-/// Retains the owning instance of an owned handle. Null and relative handles
-/// are no-ops.
-pub fn retain(handle: Handle) void {
+/// Retains the owning instance of an owned handle. `external` marks a root
+/// reference; null and relative handles are no-ops.
+pub fn retain(handle: Handle, external: bool) void {
     const object = obj(handle) orelse return;
-    object.ops.retain(object.instance);
+    object.ops.retain(object.instance, external);
 }
 
-/// Releases the owning instance of an owned handle. Null and relative handles
-/// are no-ops.
-pub fn release(handle: Handle) void {
+/// Releases the owning instance of an owned handle. `external` must match the
+/// flag passed to `retain`; null and relative handles are no-ops.
+pub fn release(handle: Handle, external: bool) void {
     const object = obj(handle) orelse return;
-    object.ops.release(object.instance);
+    object.ops.release(object.instance, external);
 }
 
 const TestProbe = struct {
@@ -88,12 +90,14 @@ const TestProbe = struct {
     releases: u32 = 0,
 };
 
-fn probeRetain(context: *anyopaque) void {
+fn probeRetain(context: *anyopaque, external: bool) void {
+    _ = external;
     const probe: *TestProbe = @ptrCast(@alignCast(context));
     probe.retains += 1;
 }
 
-fn probeRelease(context: *anyopaque) void {
+fn probeRelease(context: *anyopaque, external: bool) void {
+    _ = external;
     const probe: *TestProbe = @ptrCast(@alignCast(context));
     probe.releases += 1;
 }
@@ -129,12 +133,12 @@ test "owned handles point at objects" {
     try testing.expectEqual(@as(?*anyopaque, null), owner(0));
     try testing.expectEqual(@as(?*anyopaque, null), owner(relative(4)));
 
-    retain(first);
-    retain(second);
-    retain(0);
-    retain(relative(4));
-    release(first);
-    release(0);
+    retain(first, true);
+    retain(second, false);
+    retain(0, true);
+    retain(relative(4), true);
+    release(first, true);
+    release(0, true);
     try testing.expectEqual(@as(u32, 2), probe.retains);
     try testing.expectEqual(@as(u32, 1), probe.releases);
 }
