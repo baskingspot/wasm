@@ -1584,10 +1584,22 @@ fn isTrapError(err: anyerror) bool {
     };
 }
 
+/// Zig 0.17.1's x86_64 Debug backend miscompiles `==` and `!=` on optional
+/// error values: equal errors compare unequal, and two nulls can compare
+/// unequal. Compare the integer code instead; 0 means no error.
+fn errorCode(err: ?anyerror) u16 {
+    if (err) |value| return @intFromError(value);
+    return 0;
+}
+
+fn sameError(a: ?anyerror, b: ?anyerror) bool {
+    return errorCode(a) == errorCode(b);
+}
+
 fn callOutcomesEqual(a: CallOutcome, b: CallOutcome) bool {
     if (a.invoked != b.invoked) return false;
     if (a.ok != b.ok) return false;
-    if (a.err != b.err) return false;
+    if (!sameError(a.err, b.err)) return false;
     if (a.len != b.len) return false;
     if (!std.mem.eql(u8, a.kinds[0..a.len], b.kinds[0..b.len])) return false;
     if (!std.mem.eql(u64, a.bits[0..a.len], b.bits[0..b.len])) return false;
@@ -1596,9 +1608,9 @@ fn callOutcomesEqual(a: CallOutcome, b: CallOutcome) bool {
 
 fn outcomesEqual(a: Outcome, b: Outcome) bool {
     if (a.compile_ok != b.compile_ok) return false;
-    if (a.compile_err != b.compile_err) return false;
+    if (!sameError(a.compile_err, b.compile_err)) return false;
     if (a.spawn_ok != b.spawn_ok) return false;
-    if (a.spawn_err != b.spawn_err) return false;
+    if (!sameError(a.spawn_err, b.spawn_err)) return false;
     if (a.fuel_remaining != b.fuel_remaining) return false;
     if (a.exit_code != b.exit_code) return false;
     if (a.trap_function != b.trap_function) return false;
