@@ -1,9 +1,10 @@
 # Architecture
 
 Status: settled 2026-12-26; updated for the landed runtime (reference-counted
-funcref Cores, cross-instance linking, build steps) and the stdx/testingx
-adoption (stdx UTF-8 name validation, testingx test runner, testingx Go-style
-benchmarks). This is
+funcref Cores, cross-instance linking, build steps, `src/trap.zig` lowercase
+rename), the stdx/testingx adoption (stdx UTF-8 name validation, testingx test
+runner, testingx Go-style benchmarks), and the showcase CLI (`examples/run.zig`
+over `baskingspot/cli` v0.4.0, shared by acceptance and `just demo`). This is
 the internal contract for the decoder, validator, instance, interpreter,
 embedding surface, WASI host, and WAST runner. Where this file and the code
 disagree, the code is right only after this file changes on purpose. Scope and
@@ -77,7 +78,8 @@ src/interpreter.zig, numeric.zig           -> executes frames on *Instance
 src/Instance.zig, Module.zig, root.zig     -> public surface
 src/wasi/{root,abi,Capabilities,Fd,Preview1}.zig -> wasm-wasi module
 test/wast/{main,runner,script,sexpr}.zig, test/acceptance/*, test/fuzz/*,
-bench/{bench,fuel}.zig, bench/fixtures/*       -> developer only
+bench/{bench,fuel}.zig, bench/fixtures/*,
+examples/{run,demo,plugin,escape}.zig          -> developer only
 ```
 
 `wasm` never imports `wasm-wasi`, and `wasm-wasi` imports `wasm`. The `wasm`
@@ -878,11 +880,43 @@ embedder reads `exitCode()`.
   `zig build wast -- test/testsuite/i32.wast` all run the selected file.
 - Zig acceptance: `test/acceptance/` holds two `wasm32-wasi` sources (hello
   world; args + env + preopen file + stdout) and one freestanding module with
-  exported functions and zero imports, plus `run_wasm.zig` (host runner with
-  `Capabilities.initIo`) and `check.zig` (comparison against native builds).
+  exported functions and zero imports, plus `check.zig` (comparison against
+  native builds). The host runner is the showcase CLI `examples/run.zig` built
+  with the `wasm`, `wasm-wasi`, and `cli` modules (the earlier
+  `test/acceptance/run_wasm.zig` is removed); `check.zig` takes six artifact
+  paths: `hello_native`, `args_env_file_native`, `hello_wasm`,
+  `args_env_file_wasm`, `freestanding_wasm`, and `run`.
   `zig build acceptance` cross-compiles guests with `wasm32-wasi`/
   `wasm32-freestanding` at `lime1` `-O ReleaseSmall`, builds the native
   counterparts, runs all of them, and prints `acceptance: 3/3 passed`.
+- Showcase CLI and demo: `examples/run.zig` is a `wasm-run` CLI with two
+  subcommands. `run` opens a `wasm32-wasi` command module with
+  `Capabilities.initIo`, guest argv `[basename(module), ...guest args]`, guest
+  env from `--env K=V` (empty by default), a read+write preopen per `--dir
+  PATH` (same path string, resolved from the host cwd), and the
+  `--fuel`/`--max-pages`/`--max-call-depth`/`--max-values`/
+  `--max-table-elements` limits (defaults 100,000,000 / 4096 / 512 / 65536 /
+  65536), then calls `_start`; `proc_exit` sets the exit status, a normal
+  return is 0, and a trap prints `trap: <Name> (function <idx>, offset <off>)`
+  to stderr and exits 1. `call` binds one host import, `env.log(i32, i32) ->
+  void` (prints `[guest] <bytes>` to stdout), calls the named export with
+  parsed i32/i64/f32/f64 arguments, and prints `result: <valtype> <value>` (or
+  `result[i]: ...`). Usage errors print usage to stderr and exit 2.
+  `examples/plugin.zig` is the `wasm32-freestanding` guest (`env.log` import;
+  `greet`, `add`, `spin` exports, entry disabled, `-rdynamic`) and
+  `examples/escape.zig` is the `wasm32-wasi` guest that tries to open
+  `../outside/secret.txt` and a `link/secret.txt` symlink to `../outside`
+  inside its `scratch` preopen. `examples/demo.zig` is the native driver behind
+  `zig build demo` / `just demo`: it makes a fresh `/tmp` sandbox per run with
+  `scratch/`, an `outside/secret.txt` neighbor, and `scratch/link ->
+  ../outside`, runs five checked beats, prints each command and child output
+  with `PASS`/`FAIL`, and ends with `demo: 5/5 passed`. The beats: A runs
+  `hello.wasm` (`hello, world`); B runs `args_env_file.wasm` with `--dir
+  scratch --env WASM_ACCEPT_ENV=beta -- alpha` (`file=arg=alpha env=beta`); C
+  runs `escape.wasm` under `--dir scratch` and expects both opens blocked and
+  no `LEAK` or `classified-payload`; D calls `plugin.wasm add 2 3` and expects
+  `[guest] hello from wasm` and `result: i64 5`; E calls `plugin.wasm spin`
+  under `--fuel 500` and expects a nonzero exit with `trap: FuelExhausted`.
 - Test plan: unit tests colocated in each file (`zig build test`), both module
   test binaries running through `baskingspot/testingx` v0.6.0's simple test
   runner (`--allow-empty-filter` plus passthrough args); fuzz smoke in `test`
@@ -915,6 +949,11 @@ embedder reads `exitCode()`.
 - `baskingspot/testingx` v0.6.0: `.lazy = true`, developer-only. Provides the
   simple test runner both module test binaries run through, and the Go-style
   benchmark engine behind `just bench` (`testingx.addBench`).
+- `baskingspot/cli` v0.4.0: `.lazy = true`, developer-only. `examples/run.zig`
+  imports it for argument parsing (`cli.Args`, `cli.Option.is`/`isSwitch`,
+  `takeValue`, `parse`); it is used by the showcase CLI, the acceptance driver,
+  and `just demo`, and a consumer returns from `build.zig` before any dev step,
+  so it stays out of a consumer's fetch graph.
 - LEB128 decoders stay custom (`Decoder.zig` `Cursor.readU32`/`readU64`/
   `readSigned`, `Name.zig` `readLebU32`) because `stdx.wire` does not enforce
   Wasm's per-width byte cap; see Open-decision rationale.
@@ -925,8 +964,11 @@ embedder reads `exitCode()`.
 `baskingspot/stdx` v0.11.0) and `wasm-wasi` (`src/wasi/root.zig`, importing
 `wasm`). If `b.pkg_hash.len != 0` (a consumer fetching the package) it returns
 before declaring any dev step, so dev dependencies stay out of a consumer's
-fetch graph; `testingx` is loaded with `b.dependencyLazy` (null on the first
-configure pass, fetched by the build runner and the script rerun).
+fetch graph; `testingx` and `cli` are loaded with `b.dependencyLazy` (null on
+the first configure pass, fetched by the build runner and the script rerun).
+Every step that needs `cli` (`examples/run.zig`, the acceptance run, and the
+demo) stays inside `if (cli_dep) |dep| { ... }`; unwraps outside that block
+would panic on the first configure pass.
 
 - `test`: both module test binaries (`b.addTest` on the exported modules) run
   through testingx's simple runner (`.{ .path = dep.path("src/runner.zig"),
@@ -940,9 +982,17 @@ configure pass, fetched by the build runner and the script rerun).
 - `wast`: builds `test/wast/main.zig` against the shared `wasm` module, runs it
   with cwd at the repo root and passthrough args (`zig build wast -- <paths>`,
   `just wast <paths>`).
-- `acceptance`: builds the three guests for wasm targets and the two WASI
-  guests natively, builds `run_wasm` and `check`, and runs `check` with all six
-  artifact paths.
+- `acceptance`: builds the three `test/acceptance/` guests for wasm targets
+  and the two WASI guests natively, builds `run` (`examples/run.zig` against
+  the `wasm`, `wasm-wasi`, and `cli` modules) and `check`, and runs `check`
+  with all six artifact paths (`run` among them). The showcase guests
+  `examples/escape.zig` and `examples/plugin.zig` are built by the same
+  `build.zig` but wired into the demo, not acceptance.
+- `demo`: builds `examples/demo.zig` natively, runs it with cwd at the repo
+  root, and passes the `run` binary followed by the four guest artifacts
+  (`hello`, `args_env_file`, `escape`, `plugin`) as positional arguments, in
+  that order. stdio is inherited so the driver's per-beat sections and `PASS`
+  lines show up in `zig build demo` / `just demo` output.
 - `bench`: guarded by `b.lazyImport(@This(), "testingx")`, calls
   `testingx.addBench` with root `bench/bench.zig` and a dedicated `bench_mod`
   over `src/root.zig` at `.optimize = .fast` (importing `stdx` too). testingx
@@ -958,10 +1008,11 @@ configure pass, fetched by the build runner and the script rerun).
   (`just fuzz --iterations 10000`).
 
 `justfile` is the command interface: `just test`, `just wast [paths...]`,
-`just acceptance`, `just bench [args...]`, `just fuzz [args...]`, `just lint`
-(ziglint, ziglint fmt --check, nix fmt --ci, oxfmt --check, actionlint, zizmor,
-just --fmt --check), `just fmt`, and `just ci` (`test wast acceptance lint`).
-The variadic recipes pass arguments through `-- {{ ARGS }}`.
+`just acceptance`, `just demo`, `just bench [args...]`, `just fuzz [args...]`,
+`just lint` (ziglint, ziglint fmt --check, nix fmt --ci, oxfmt --check,
+actionlint, zizmor, just --fmt --check), `just fmt`, and `just ci` (`test wast
+acceptance demo lint`). The variadic recipes pass arguments through `-- {{
+ARGS }}`.
 
 ## Open-decision rationale (recorded)
 
@@ -1031,8 +1082,10 @@ against this contract before those landed. Changes to this contract go through
 | WASI host     | `src/wasi/root.zig`, `src/wasi/abi.zig`, `src/wasi/Capabilities.zig`, `src/wasi/Fd.zig`, `src/wasi/Preview1.zig`, `test/acceptance/`           |
 | WAST runner   | `test/wast/{main,runner,script,sexpr}.zig`, `docs/slop/wast-skip.txt`, `docs/slop/wast-scope.md`, `justfile`, `test/testsuite/`                |
 | benchmarks    | `bench/bench.zig`, `bench/fuel.zig`, `bench/fixtures/`, `bench/README.md`, `docs/slop/results/{bench,perf}-20261226.md`                        |
+| showcase CLI  | `examples/{run,demo,plugin,escape}.zig`, `examples/README.md`                                                                                  |
 
-`build.zig` owns all dev steps (`test`, `wast`, `acceptance`, `bench`, `fuzz`)
-as described above. `zig build test` must not depend on `test/testsuite/` being
-present; `wast` may fail with a clear message if the corpus is missing. `wasm`
-module sources never import `test/`, `std.Io` file APIs, or `wasm-wasi`.
+`build.zig` owns all dev steps (`test`, `wast`, `acceptance`, `demo`, `bench`,
+`fuzz`) as described above. `zig build test` must not depend on
+`test/testsuite/` being present; `wast` may fail with a clear message if the
+corpus is missing. `wasm` module sources never import `test/`, `std.Io` file
+APIs, or `wasm-wasi`.

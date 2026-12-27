@@ -14,7 +14,9 @@ All notable changes to wasm are recorded here. The format follows
 - `wasm-wasi` provides WASI preview1 through `Capabilities` and `Preview1`, with `Capabilities.initIo` and `bindIo` for `std.Io` and deterministic PRNG and clock defaults.
 - `just wast` runs the WAST conformance suite over the vendored spec testsuite, and `just acceptance` runs Zig `wasm32-wasi` and `wasm32-freestanding` guests under `wasm` and `wasm-wasi`.
 - `just bench` runs the interpreter benchmarks and `just fuzz` mutates seed modules through decode, validate, spawn, and call.
+- `just demo` runs the CLI showcase: `examples/run.zig` is a `wasm-run` CLI where `wasm-run run` executes a WASI command module with `--dir` preopens and `--env` entries under `Limits`, and `wasm-run call` calls an exported function with an `env.log` host import, printed as `[guest] <bytes>`.
+- `just acceptance` now runs its guests through `examples/run.zig` and `just ci` includes `just demo`.
 
 ### Changed
 
-- `wasm` now depends on `baskingspot/stdx` v0.11.0 for UTF-8 name validation (consumers fetch it automatically; no API change), and development uses `baskingspot/testingx` v0.6.0 for the test runner and Go-style benchmarks (`just bench` emits benchfmt, `benchstat`-compatible rows).
+- `wasm` now depends on `baskingspot/stdx` v0.11.0 for UTF-8 name validation (consumers fetch it automatically; no API change), and development uses `baskingspot/testingx` v0.6.0 for the test runner and Go-style benchmarks (`just bench` emits benchfmt, `benchstat`-compatible rows) and `baskingspot/cli` v0.4.0 for the showcase CLI (`examples/run.zig`); the last two are lazy dev dependencies that consumers do not fetch.
