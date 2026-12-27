@@ -75,11 +75,11 @@ WASM_ACCEPT_ENV=beta /path/to/run_wasm /tmp/wasm-accept/args_env_file.wasm alpha
 
 Sizes and imports/exports from a small section parser over the emitted files.
 
-| artifact             |  bytes | exports                                             | imports |
-| -------------------- | -----: | --------------------------------------------------- | ------: |
-| `hello.wasm`         | 31,421 | `memory`, `_start`                                  |      28 |
-| `args_env_file.wasm` | 54,614 | `memory`, `_start`                                  |      32 |
-| `freestanding.wasm`  |    145 | `memory`, `__stack_pointer` (global), `hash`, `add` |       0 |
+| artifact | bytes | exports | imports |
+| --- | ---: | --- | ---: |
+| `hello.wasm` | 31,421 | `memory`, `_start` | 28 |
+| `args_env_file.wasm` | 54,614 | `memory`, `_start` | 32 |
+| `freestanding.wasm` | 145 | `memory`, `__stack_pointer` (global), `hash`, `add` | 0 |
 
 - `hello.wasm` imports 28 `wasi_snapshot_preview1` functions, matching
   `recon.md`: `proc_exit`, `random_get`, `clock_time_get`, `clock_res_get`,

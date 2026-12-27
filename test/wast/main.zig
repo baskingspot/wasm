@@ -6,6 +6,8 @@
 //! testsuite under `test/testsuite/`.
 //!
 //! Usage: `zig build wast -- [--filter=SUBSTR] [--verbose] [paths...]`
+//! A single leading `--` is ignored so `just wast -- -- path` style
+//! invocations still parse paths.
 
 const std = @import("std");
 const Io = std.Io;
@@ -27,6 +29,9 @@ const Options = struct {
 fn parseArgs(gpa: Allocator, cli: []const [:0]const u8) !Options {
     var options: Options = .{};
     var i: usize = 1;
+    // `zig build wast -- -- path` forwards the literal `--` as the first
+    // argument; ignore one so the remaining arguments parse normally.
+    if (i < cli.len and std.mem.eql(u8, cli[i], "--")) i += 1;
     while (i < cli.len) : (i += 1) {
         const arg = cli[i];
         if (std.mem.eql(u8, arg, "--verbose") or std.mem.eql(u8, arg, "-v")) {
@@ -242,4 +247,38 @@ pub fn main(init: std.process.Init) !u8 {
     try stdout_file.flush();
 
     return if (total_failed > 0) 1 else 0;
+}
+
+const testing = std.testing;
+
+test "parseArgs skips one leading separator and keeps flags and paths" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const with_separator = [_][:0]const u8{
+        "wast", "--", "--verbose", "a.wast", "--filter=foo",
+    };
+    const options = try parseArgs(arena, &with_separator);
+    try testing.expect(options.verbose);
+    try testing.expectEqualStrings("foo", options.filter.?);
+    try testing.expectEqual(@as(usize, 1), options.paths.items.len);
+    try testing.expectEqualStrings("a.wast", options.paths.items[0]);
+
+    const plain = [_][:0]const u8{ "wast", "test/testsuite/i32.wast", "-v" };
+    const plain_options = try parseArgs(arena, &plain);
+    try testing.expect(plain_options.verbose);
+    try testing.expect(plain_options.filter == null);
+    try testing.expectEqual(@as(usize, 1), plain_options.paths.items.len);
+    try testing.expectEqualStrings(
+        "test/testsuite/i32.wast",
+        plain_options.paths.items[0],
+    );
+
+    // Only a single leading `--` is ignored.
+    const twice = [_][:0]const u8{ "wast", "--", "--", "a.wast" };
+    try testing.expectError(error.UnknownFlag, parseArgs(arena, &twice));
+
+    const missing = [_][:0]const u8{ "wast", "--filter" };
+    try testing.expectError(error.MissingFilterValue, parseArgs(arena, &missing));
 }

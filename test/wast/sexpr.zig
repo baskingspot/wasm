@@ -13,6 +13,9 @@
 //! - block comments: `(; ... ;)`, arbitrarily nested
 //! - whitespace: space, tab, newline, carriage return
 //!
+//! Lists may nest at most `max_depth` levels deep; deeper input fails with
+//! `error.NestingTooDeep` instead of recursing until the stack overflows.
+//!
 //! Every node records the byte range `[start, end)` it spans in the source.
 //! Nodes are stored in post-order: a list node appears after all of its
 //! descendants, and `Node.kind.list` holds the child indices in source order.
@@ -44,8 +47,12 @@ pub const Error = error{
     UnterminatedComment,
     InvalidEscape,
     InvalidUtf8,
+    NestingTooDeep,
     OutOfMemory,
 };
+
+/// Maximum number of nested lists the recursive-descent parser accepts.
+pub const max_depth: u32 = 1024;
 
 pub const Tree = struct {
     nodes: []const Node,
@@ -127,6 +134,9 @@ const Parser = struct {
     gpa: std.mem.Allocator,
     source: []const u8,
     pos: usize = 0,
+    /// Number of lists currently open; bounds the parseList/parseExpr
+    /// recursion.
+    depth: u32 = 0,
     nodes: std.ArrayList(Node) = .empty,
     roots: std.ArrayList(u32) = .empty,
 
@@ -181,6 +191,9 @@ const Parser = struct {
     }
 
     fn parseList(p: *Parser) Error!u32 {
+        if (p.depth >= max_depth) return error.NestingTooDeep;
+        p.depth += 1;
+        defer p.depth -= 1;
         const start = p.pos;
         p.pos += 1; // consume "("
         var children: std.ArrayList(u32) = .empty;
@@ -887,6 +900,47 @@ test "malformed: invalid utf8 codepoint" {
     for (cases) |src| {
         try testing.expectError(error.InvalidUtf8, parse(testing.allocator, src));
     }
+}
+
+test "nesting at the depth cap parses and one level deeper fails" {
+    var ok_buf: std.ArrayList(u8) = .empty;
+    defer ok_buf.deinit(testing.allocator);
+    try ok_buf.appendNTimes(testing.allocator, '(', max_depth);
+    try ok_buf.appendNTimes(testing.allocator, ')', max_depth);
+    var ok_tree = try parse(testing.allocator, ok_buf.items);
+    defer ok_tree.deinit();
+    try testing.expectEqual(@as(usize, 1), ok_tree.roots.len);
+    try testing.expectEqual(@as(usize, max_depth), ok_tree.nodes.len);
+    for (ok_tree.nodes, 0..) |n, i| {
+        // The innermost node is the empty list; every other list wraps one
+        // child.
+        const expected_children: usize = if (i == 0) 0 else 1;
+        try testing.expectEqual(expected_children, n.kind.list.len);
+    }
+
+    var deep_buf: std.ArrayList(u8) = .empty;
+    defer deep_buf.deinit(testing.allocator);
+    try deep_buf.appendNTimes(testing.allocator, '(', max_depth + 1);
+    try deep_buf.appendNTimes(testing.allocator, ')', max_depth + 1);
+    try testing.expectError(error.NestingTooDeep, parse(testing.allocator, deep_buf.items));
+}
+
+test "hostile nesting fails cleanly instead of overflowing the stack" {
+    // 2000 nested parens used to recurse until SIGABRT; partial allocations
+    // must still be released (the testing allocator reports leaks).
+    const count = 2000;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendNTimes(testing.allocator, '(', count);
+    try buf.appendSlice(testing.allocator, "leaf");
+    try buf.appendNTimes(testing.allocator, ')', count);
+    try testing.expectError(error.NestingTooDeep, parse(testing.allocator, buf.items));
+
+    // Unbalanced input trips the cap before it can report UnexpectedEnd.
+    var open_only: std.ArrayList(u8) = .empty;
+    defer open_only.deinit(testing.allocator);
+    try open_only.appendNTimes(testing.allocator, '(', count);
+    try testing.expectError(error.NestingTooDeep, parse(testing.allocator, open_only.items));
 }
 
 test "errors after allocations release memory" {

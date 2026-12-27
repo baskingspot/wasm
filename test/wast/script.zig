@@ -786,13 +786,24 @@ const Parser = struct {
         return floatValue(T, bits);
     }
 
+    /// Validates `_` placement and returns `token` with underscores removed.
+    /// One left-to-right pass: the exponent-part state flips at most once, so
+    /// each byte is visited a constant number of times regardless of how many
+    /// underscores the literal contains.
     fn cleanFloatToken(self: *Parser, token: []const u8, idx: u32) Error![]const u8 {
         var start: usize = 0;
         if (token[0] == '+' or token[0] == '-') start = 1;
         const hex = token.len >= start + 2 and token[start] == '0' and
             (token[start + 1] == 'x' or token[start + 1] == 'X');
         var has_underscore = false;
-        for (token, 0..) |c, i| {
+        var in_exp = false;
+        var i: usize = start;
+        while (i < token.len) : (i += 1) {
+            const c = token[i];
+            if ((hex and (c == 'p' or c == 'P')) or (!hex and (c == 'e' or c == 'E'))) {
+                in_exp = true;
+                continue;
+            }
             if (c != '_') continue;
             has_underscore = true;
             if (i == 0 or i + 1 >= token.len) {
@@ -801,13 +812,6 @@ const Parser = struct {
                     idx,
                     "misplaced underscore in float literal",
                 );
-            }
-            var in_exp = false;
-            var j: usize = start + (if (hex) @as(usize, 2) else @as(usize, 0));
-            while (j < i) : (j += 1) {
-                const cj = token[j];
-                if (hex and (cj == 'p' or cj == 'P')) in_exp = true;
-                if (!hex and (cj == 'e' or cj == 'E')) in_exp = true;
             }
             const prev_ok = floatDigitOk(token[i - 1], hex, in_exp);
             const next_ok = floatDigitOk(token[i + 1], hex, in_exp);
@@ -1145,6 +1149,50 @@ test "float literals: decimal, exponent, hex, inf, underscores" {
     try testing.expectEqual(@as(u64, 0), ret.expected[4].f64);
     try testing.expectEqual(@as(u64, @bitCast(@as(f64, 123.45e1))), ret.expected[5].f64);
     try testing.expectEqual(@as(u64, 0x7ff0000000000000), ret.expected[6].f64);
+}
+
+test "long float token with underscores validates in a single pass" {
+    const gpa = testing.allocator;
+    const pairs: usize = 50_000;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendSlice(gpa, "(invoke \"f\" (f64.const 0");
+    for (0..pairs) |_| try src.appendSlice(gpa, "_0");
+    try src.appendSlice(gpa, ".0))");
+    try testing.expect(src.items.len > 100_000);
+
+    var parsed = try testParse(src.items);
+    defer parsed.deinit();
+    const value = parsed.slice()[0].invoke.args[0];
+    try testing.expectEqual(@as(u64, 0), value.f64);
+
+    // A long token that fails at the final underscore still scans linearly.
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(gpa);
+    try bad.appendSlice(gpa, "(invoke \"f\" (f64.const 1e1");
+    for (0..pairs) |_| try bad.appendSlice(gpa, "_0");
+    try bad.appendSlice(gpa, "_))");
+    try testing.expectError(error.InvalidLiteral, testParse(bad.items));
+
+    // Underscores in the exponent still require digits on both sides.
+    var exp_ok = try testParse("(invoke \"f\" (f64.const 0x1_fp1_0) (f64.const 1e1_0))");
+    defer exp_ok.deinit();
+    try testing.expectEqual(
+        @as(u64, @bitCast(@as(f64, 31744.0))),
+        exp_ok.slice()[0].invoke.args[0].f64,
+    );
+    try testing.expectEqual(
+        @as(u64, @bitCast(@as(f64, 1e10))),
+        exp_ok.slice()[0].invoke.args[1].f64,
+    );
+    try testing.expectError(
+        error.InvalidLiteral,
+        testParse("(invoke \"f\" (f64.const 1e_10))"),
+    );
+    try testing.expectError(
+        error.InvalidLiteral,
+        testParse("(invoke \"f\" (f64.const 0x1p1_e2))"),
+    );
 }
 
 test "NaN literals and expected patterns" {
