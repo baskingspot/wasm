@@ -28,9 +28,12 @@ live in [wast-scope.md](wast-scope.md).
   aligned pointers to `Funcref.Obj{ instance, func_index, ops }` blocks in the
   owning instance's `Core.funcrefs`; relative handles (`(index << 1) | 1`)
   carry a function index in the reading instance's space at host/global
-  boundaries. A `Core` is reference counted; tables and globals holding
-  foreign owned handles retain its Core via `Funcref.retain`/`release`, and
-  self-owned handles skip the reference to avoid cycles.
+  boundaries. A `Core` is reference counted; tables, globals, and imported
+  providers retain its Core via `Funcref.retain`/`release` (and explicit
+  `retainImportCore`), with an `external` flag separating roots (instances and
+  host-owned tables/globals) from internal edges, and self-owned handles skip
+  the reference to avoid cycles. Unreachable internal Core cycles are
+  collected by a mark-and-sweep pass.
 - NaN: every NaN-producing float op canonicalizes to canonical NaN; bitwise
   ops (`abs`, `neg`, `copysign`) preserve payload; loads/stores/consts keep
   bits. Deterministic across hosts.
@@ -48,12 +51,15 @@ live in [wast-scope.md](wast-scope.md).
   a few percent), well under the 10% threshold. Keep per-instruction fuel;
   revisit only if a median clears 10%.
 - Core lifetime: `Core` is heap-allocated, stable across `Instance` moves, and
-  reference counted (`refs`). It owns the spawn `gpa`, `limits`, remaining
-  fuel, index-space arrays, `funcrefs`, dropped flags, and defined
-  globals/tables/memory; the `Instance` owns only the value/frame stacks and
-  one Core reference. When the last reference drops, `Core.destroy` frees all
-  of it, including a compiled module copy made when the Core outlives the
-  caller's `Module`.
+  reference counted (`refs` total, `external_refs` roots). It owns the spawn
+  `gpa`, `limits`, remaining fuel, index-space arrays, `funcrefs`, dropped
+  flags, `retained_imports`, and defined globals/tables/memory; the `Instance`
+  owns only the value/frame stacks and one external Core reference. When the
+  last reference drops, `Core.destroy` frees all of it, including a compiled
+  module copy made when the Core outlives the caller's `Module`. When the last
+  external root drops while internal references remain, a mark-and-sweep pass
+  collects unreachable Core cycles (e.g. two instances importing each other's
+  tables/functions).
 - `std.Io` convenience for WASI ships in v1 (`Capabilities.initIo`/`bindIo`).
 - Name section: function-name subsection parsed at compile; trap info itself
   stays `(function index, byte offset)`.
@@ -75,11 +81,13 @@ bench/*                                     -> developer only
 `wasm` never imports `wasm-wasi`. The decoder is section-level only and does
 not decode function bodies; validator decodes and type-checks bodies once; the
 interpreter never parses wasm binary bytes. `Funcref.zig` has no dependency on
-`Instance.zig`: it defines handles, `Ops{retain, release}`, and opaque
+`Instance.zig`: it defines handles, `Ops{retain(context, external),
+release(context, external)}`, and opaque
 `Obj{ instance: *anyopaque, func_index: u32, ops: *const Ops }` so the instance
-layer can store and refcount its `Core` without a cycle. `Table.zig` and
-`Global.zig` store an `owner: ?*anyopaque` and retain/release foreign owned
-handles through `Ops` instead of importing `Instance`.
+layer can store and refcount its `Core` without a cycle. `Memory.zig`,
+`Table.zig`, and `Global.zig` store an `owner: ?*anyopaque` (creating Core for
+instance-defined objects, null for host-created objects) and retain/release
+foreign owned handles through `Ops` instead of importing `Instance`.
 
 ## Public API (module `wasm`, `src/root.zig`)
 
@@ -143,8 +151,11 @@ call or global boundary does not name another instance's memory. Inside the
 runtime, `Instance.valueToSlot`/`slotToValue` and `Core.funcRefHandle` turn a
 `FuncRef` into an owned handle into the owning `Core.funcrefs` slice, and
 `Funcref.index` / `Funcref.obj` / `Funcref.owner` decode either form back.
-`Funcref.retain`/`release` are no-ops for null and relative handles and call
-the owning `Obj.ops` hooks for owned handles. Externref is rejected by the
+`Funcref.retain(handle, external)` / `Funcref.release(handle, external)` are
+no-ops for null and relative handles and call the owning `Obj.ops` hooks for
+owned handles; `external` must match between the retain and release and marks
+whether the holder is outside the Core graph (instance or host-owned
+table/global) or a Core-owned internal edge. Externref is rejected by the
 validator.
 
 `Instance.call` accepts a tuple of literals or `Value`s, or a `[]const Value`.
@@ -347,11 +358,11 @@ subsection (duplicate/invalid subsections are ignored, never fatal).
 `Instance` borrows its `Module` for its lifetime and owns only the execution
 stacks (`values`, `frames`), caller-visible state (`trap_info`, `exit_code`),
 and a reference to a heap-allocated, stable `Core`. The Core owns every other
-runtime resource: `gpa`, `limits`, `refs`, `fuel_remaining`, the
-function/global/table index-space arrays, `funcrefs`, `data_dropped`,
-`elem_dropped`, and the defined memory/tables/globals. `Instance` values are
-returned and stored by value, so owned funcref handles point at the stable
-`Core` and its `funcrefs` slice, not at the `Instance`:
+runtime resource: `gpa`, `limits`, `refs`/`external_refs`, `fuel_remaining`,
+the function/global/table index-space arrays, `funcrefs`, `data_dropped`,
+`elem_dropped`, `retained_imports`, and the defined memory/tables/globals.
+`Instance` values are returned and stored by value, so owned funcref handles
+point at the stable `Core` and its `funcrefs` slice, not at the `Instance`:
 
 ```zig
 pub const Core = struct {
@@ -359,7 +370,6 @@ pub const Core = struct {
     owned_module: ?*Module = null, // compiled copy if the Core outlives caller's Module
     gpa: Allocator,
     limits: Limits,
-    refs: u32 = 1,
     fuel_remaining: u64,
     memory_ptr: ?*Memory,
     tables: []*Table,
@@ -368,30 +378,63 @@ pub const Core = struct {
     funcrefs: []Funcref.Obj,       // one Obj per function index; handles point here
     data_dropped: []bool,
     elem_dropped: []bool,
-    pub fn retainRef(self: *Core) void;      // refs += 1
-    pub fn releaseRef(self: *Core) void;     // refs -= 1; destroy at 0
+    retained_imports: std.ArrayList(*Core) = .empty, // imported provider Cores
+    refs: u32 = 1,                 // total references (internal + external)
+    external_refs: u32 = 1,        // roots: the Instance plus host-owned tables/globals
+    destroying: bool = false,      // ignore retain/release during teardown
+    // GC bookkeeping: gc_prev/gc_next live-core list, gc_mark, gc_queue_next, gc_collecting
+    pub fn retainRef(self: *Core) void;      // internal edge: refs += 1 (no-op if destroying)
+    pub fn retainExternal(self: *Core) void; // root: refs += 1, external_refs += 1
+    pub fn releaseRef(self: *Core) void;     // internal release; destroy at refs == 0
+    pub fn releaseExternal(self: *Core) void; // root release; may run cycle collection
     pub fn ensureOwnedModule(self: *Core) bool; // compile a Core-owned Module copy
     pub fn resolveFunc(self: *Core, index: u32) ?Resolved;
     pub fn funcRefHandle(self: *Core, index: u32) ?u64;
     pub fn valueToSlot(self: *Core, value: Value) error{TypeMismatch}!u64;
     pub fn slotToValue(self: *const Core, valtype: Valtype, slot: u64) Value;
     pub fn elemSlot(self: *Core, expr: ElemExpr) u64;
-    // destroy() (private) frees defined resources, arrays, funcrefs, owned_module, self
+    // destroy() (private) frees defined resources, retained imports, arrays,
+    // funcrefs, owned_module, unregisters from live_cores, then self
 };
 ```
 
 `Core` is reference counted from the initial spawn reference plus one
 reference for every table or global (owned by another Core, or host-created)
-that stores one of its owned handles. `retainRef`/`releaseRef` are wired into
-`Funcref.Ops` as `core_ops` (`coreRetainOpaque`/`coreReleaseOpaque`), which
-each `Funcref.Obj` points at. `destroy` deinits and destroys defined globals,
-memory, and tables (their deinits release handles from other Cores), frees the
+that stores one of its owned handles, and one for every imported provider Core
+in `retained_imports`. The initial Instance reference starts as an external
+root (`refs = 1`, `external_refs = 1`); a host-created table or global stores
+handles with `external = true`, while a Core-owned table/global or an imported
+provider uses `external = false`. `retainRef`/`releaseRef` and
+`retainExternal`/`releaseExternal` are wired into `Funcref.Ops` as `core_ops`
+(`coreRetainOpaque`/`coreReleaseOpaque`), which each `Funcref.Obj` points at;
+retain/release are no-ops once `destroying` is set. `retained_imports` holds
+provider Cores retained during `linkImports` for imported tables, globals, and
+memories whose `owner` is non-null and not this Core, and for `wasm_func`
+targets. `destroy` sets `destroying`, deinits and destroys defined globals,
+memory, and tables (their deinits release handles from other Cores), releases
+each `retained_imports` entry with `releaseRef` and deinits the list, frees the
 index-space arrays and dropped flags, frees `funcrefs`, deinits and destroys
-`owned_module` if present, then destroys the Core itself. Execution stacks are
-not in the Core and are freed by `Instance.deinit`. `ensureOwnedModule`
-compiles a fresh copy of the module bytes from `gpa` (once) and points
-`module` at it so the Core remains valid after the embedder drops its
-`Module`; it returns false on allocation failure.
+`owned_module` if present, unregisters the Core from `live_cores`, then
+destroys the Core itself. Execution stacks are not in the Core and are freed
+by `Instance.deinit`. `ensureOwnedModule` compiles a fresh copy of the module
+bytes from `gpa` (once) and points `module` at it so the Core remains valid
+after the embedder drops its `Module`; it returns false on allocation failure.
+
+Cycle collection: every completed Core is registered in the global
+`live_cores` list when spawn reaches `core_ready`. A Core with
+`external_refs > 0` is a root; reachability follows internal edges --
+`retained_imports` and foreign owned handles stored in the Core's defined
+tables and funcref globals. `releaseExternal` decrements `refs` and
+`external_refs`; when `refs` hits 0 it destroys the Core, and when
+`external_refs` hits 0 with `refs > 0` (and not already inside a collection)
+it runs `collectUnreachable`: mark from all `external_refs > 0` roots,
+mark unreachable Cores `gc_collecting`, clear edges among collected Cores
+(drop collected targets from `retained_imports`, zero table entries and
+funcref global slots pointing at collected Cores) so teardown deinit never
+touches freed memory, then call `destroy` on each collected Core. This
+collects unreachable cycles such as two instances that import each other's
+functions or shared tables while no external root (live Instance or host-owned
+table/global handle) reaches either one.
 
 The `Instance` fields visible to the interpreter:
 
@@ -440,37 +483,46 @@ ops = &core_ops }` for every function index); initialize defined globals with
 `Global.initSlot(valtype, mutability, core, slot)` (raw slot so owned handles
 from `ref.func` and imported funcref globals survive, and foreign handles are
 retained); allocate defined memory at initial pages (zeroed) and defined
-tables at initial size (zero handles) with `table.owner = core`; apply active
+tables at initial size (zero handles), setting `memory.owner = core` and
+`table.owner = core`; apply active
 element then data segments (out-of-bounds -> `TableOutOfBounds`/
 `MemoryOutOfBounds` with `Diagnostics`); mark active segments dropped; allocate
 `values`/`frames` stack buffers; run `start` if present. Limits: initial
 pages/elements above the cap -> `MemoryLimitExceeded`/`TableLimitExceeded`.
 Imported memory or table whose current size exceeds the instance cap is the
-same error. Imported tables keep their existing `owner`; host-created tables
-and globals have `owner = null`. A wasm function import is checked at link
-time: its provider `Core` must be non-null and its `func_types[func_index]`
-must equal the importer's declared type (`ImportTypeMismatch` otherwise); host
-imports must fit `max_results` in params and results.
+same error. Imported memory/tables/globals keep their existing `owner`;
+host-created objects have `owner = null`. `linkImports` retains the provider
+Core for an imported table, global, or memory whose `owner` is non-null and is
+not this Core, and for a `wasm_func` target (`retainImportCore`; self is
+skipped), appending it to `retained_imports`; those references are released
+by `Core.destroy` or by early spawn-failure cleanup. A wasm function import is
+checked at link time: its provider `Core` must be non-null and its
+`func_types[func_index]` must equal the importer's declared type
+(`ImportTypeMismatch` otherwise); host imports must fit `max_results` in
+params and results.
 
 Spawn failure and Core release: allocations made before spawn succeeds are
 tracked in `SpawnState`. Early failures (before `core_ready`, i.e. before
-resource fields are published to the Core) free owned tables/globals/memory,
-arrays, `Core` directly in `cleanupSpawnFailure`; no handle can have escaped
-yet. Once `core_ready` is set (before segments and `start`, so handles can
-land in shared tables/globals), cleanup frees the execution stack buffers and
-releases the spawn Instance's Core reference through the same path as
+resource fields are published to the Core and the Core is registered) free
+owned tables/globals/memory, arrays, release any `retained_imports` with
+`releaseRef`, and destroy the `Core` directly in `cleanupSpawnFailure`; no
+handle from this Core can have escaped to an external table/global yet. Once
+`core_ready` is set (before segments and `start`, so handles can land in
+shared tables/globals), cleanup frees the execution stack buffers and releases
+the spawn Instance's external Core reference through the same path as
 `Instance.deinit`: if `core.refs > 1`, first call `ensureOwnedModule` so the
 surviving Core owns its module; on OOM the spawn reference is kept (leaking
-safely rather than leaving dangling handles), otherwise `releaseRef` drops the
-reference and any table/global that retained the Core keeps it alive until
-its last release destroys it. There is no Zombie object, retained-table scan,
-or `Table.retain` hook.
+safely rather than leaving dangling handles), otherwise `releaseExternal`
+drops the root reference and any table/global/provider that retained the Core
+keeps it alive until its last release (or cycle collection) destroys it.
+There is no Zombie object, retained-table scan, or `Table.retain` hook.
 
-`Instance.deinit` frees the value and frame stacks, then releases its Core
-reference the same way: if `core.refs > 1`, it first calls `ensureOwnedModule`;
-if that OOMs it leaves the reference held (leaks safely, never UAF) and
-returns, otherwise it calls `core.releaseRef()` and the last reference
-destroys the Core and its resources.
+`Instance.deinit` frees the value and frame stacks, then releases its external
+Core reference the same way: if `core.refs > 1`, it first calls
+`ensureOwnedModule`; if that OOMs it leaves the reference held (leaks safely,
+never UAF) and returns, otherwise it calls `core.releaseExternal()`; the last
+reference destroys the Core, and a root release with internal references left
+triggers cycle collection.
 
 Call convention (shared stack): `Instance.callFunc` validates args against the
 declared `FuncType` in `validated.func_types`, encodes them into slots via
@@ -555,8 +607,8 @@ arithmetic wraps. Numeric ops live in `numeric.zig` as pure functions on bits
 so they are tested without the interpreter.
 
 A host trap records `TrapInfo{ function = current frame func, offset = call
-instr offset }` and propagates. A host result-count mismatch (below) is
-`HostTrap` with the same trap info. A host `requestExit` sets the root's
+instr offset }` and propagates. A host that leaves any declared result slot
+unwritten (`!Call.complete()`, below) is `HostTrap` with the same trap info. A host `requestExit` sets the root's
 `exit_code`; the interpreter stops at the next loop check (unwinding all frames
 is done by `Instance.abort()` after `run`), and `Instance.callFunc` returns
 `error.Exit`. A trap in the start function during spawn propagates its
@@ -565,7 +617,7 @@ is done by `Instance.abort()` after `run`), and `Instance.callFunc` returns
 ## Memory, Table, Global
 
 ```zig
-Memory = struct { bytes: []u8, pages: u32, max_pages: u32, gpa: Allocator,
+Memory = struct { bytes: []u8, pages: u32, max_pages: u32, owner: ?*anyopaque = null, gpa: Allocator,
     pub fn init(gpa, pages, max_pages) error{OutOfMemory}!Memory;
     pub fn deinit(self: *Memory) void;
     pub fn sizePages(self: *const Memory) u32;
@@ -601,8 +653,12 @@ checked against `max_pages`, realloc via `gpa`, zero new pages; allocation
 failure returns -1 and leaves memory intact. Bounds checks use `u64` math
 before slicing. Slices returned by `read`/`write` are invalidated by a later
 `grow` (documented). `read`/`write` return the same `MemoryOutOfBounds` name as
-the trap. The interpreter additionally caps `memory.grow` by the owning
-instance's `Limits.max_pages` and the 2.0 maximum (see runtime growth caps).
+the trap. `owner` is the creating `Core` for instance-defined memory, null for
+host-created memory (`Memory.init`), and preserved as-is when imported; an
+importer retains that provider Core through `retained_imports` (self skipped),
+and `Core.destroy` deinits and destroys the defined memory. The interpreter
+additionally caps `memory.grow` by the owning instance's `Limits.max_pages`
+and the 2.0 maximum (see runtime growth caps).
 
 `Table.entries` are `[]u64` `Funcref` handles: zero is null, non-zero entries
 are owned or relative handles (a shared table normally holds owned handles, so
@@ -611,8 +667,10 @@ for instance-defined tables, is preserved when a table is imported, and is
 null for host-created tables. `tracks(handle)` is true when `handle` is an
 owned handle (relative/null handles never track) whose owning Core differs
 from `self.owner`, or whenever `owner` is null; only tracked handles are
-retained/released, so a table never retains its own Core (no cycle). Every
-mutation keeps the reference count exact:
+retained/released, so a table never retains its own Core (no cycle). The
+`external` flag passed to `Funcref.retain`/`release` is `self.owner == null`:
+host-owned tables count as external roots, Core-owned tables retain internal
+edges. Every mutation keeps the reference count exact:
 
 - `set`: retain the new tracked handle first, store it, then release the old
   tracked handle (re-storing the same handle balances to zero net).
@@ -631,10 +689,12 @@ mutation keeps the reference count exact:
 `init(valtype, mutability, value)` creates a host global (`owner = null`)
 encoding `value`; `initSlot(valtype, mutability, owner, slot)` creates a global
 with a known owner and raw slot, retaining a foreign owned handle in that slot
-(defined globals use this with their Core as owner). `setSlot` retains the new
-tracked handle before releasing the old one, so storing the same handle is
-safe; `deinit` releases a still-stored tracked handle and invalidates the
-global (host globals must call it; Core.destroy calls it for defined globals).
+(defined globals use this with their Core as owner). Its `external` flag is
+`self.owner == null` (host globals are roots; defined globals are internal
+edges). `setSlot` retains the new tracked handle before releasing the old one,
+so storing the same handle is safe; `deinit` releases a still-stored tracked
+handle and invalidates the global (host globals must call it; Core.destroy
+calls it for defined globals).
 The interpreter uses `getSlot`/`setSlot` without decoding, which preserves
 owned funcref handles across `global.get`/`global.set` and lets an element
 segment copy a global's handle via `Core.elemSlot`. The host boundary uses
@@ -659,12 +719,13 @@ pub const Import = struct {
 pub const Imports = []const Import;
 Call = struct {
     func_type: *const FuncType, arg_values: []const Value, result_values: [max_results]Value,
-    result_len: u8, mem: ?*Memory, ctx: ?*anyopaque, exit_slot: ?*?u32,
+    result_len: u8, written: u32, mem: ?*Memory, ctx: ?*anyopaque, exit_slot: ?*?u32,
     pub fn init(func_type: *const FuncType, args_slice: []const Value,
-        mem: ?*Memory, ctx: ?*anyopaque, exit_slot: ?*?u32) Call;
+        mem: ?*Memory, ctx: ?*anyopaque, exit_slot: ?*?u32) Call; // seeds zero/null results
     // arg/args/paramCount/paramType/resultCount/resultType
-    pub fn setResult(self: *Call, i: u32, value: Value) void; // asserts tag == resultType; raises result_len
-    pub fn results(self: *const Call) []const Value; // result_values[0..result_len]
+    pub fn setResult(self: *Call, i: u32, value: Value) void; // sets written bit i; raises result_len
+    pub fn complete(self: *const Call) bool; // all declared result bits set (true for 0 results)
+    pub fn results(self: *const Call) []const Value; // written prefix: result_values[0..result_len]
     pub fn memory(self: *const Call) ?*Memory;
     pub fn context(self: *const Call, comptime T: type) *T;
     pub fn requestExit(self: *Call, code: u32) void;
@@ -678,23 +739,27 @@ ignored. `context` is auxiliary and does not count as a binding. For a
 `max_results`) or `wasm_func` (`target` is the provider instance's `*Core` as
 `*anyopaque`, and `func_index` names its export; the importer compares the
 provider's actual `FuncType` with its declared type at link time and stores a
-`.foreign` entry). `Call.init` takes the resolved function type, the decoded
-argument `Value`s, the owner's memory, the host context, and the root's
-`exit_slot` (`&inst.exit_code`). Host funcs run synchronously on the
-interpreter's host stack. A host func may call another `Instance` (cross-instance
-linking); it must not re-enter the same instance (documented; no enforcement in
-v1). `Call.memory()` is the provider's memory (null when the instance has no
-memory); WASI handles that by returning `errno.FAULT`. `Call.init` seeds the
-result buffer with type-correct zero/null defaults so a host setting a later
-slot without an earlier one never exposes an undefined `Value` tag; the
-visible result count is `result_len` (starts 0), and `setResult` raises it to
-cover the highest written slot. `results()` returns `result_values[0..result_len]`.
-After the host returns, the caller checks `results().len ==
-ftype.results.len`; a short or over-long result list traps `HostTrap` instead
-of reading uninitialized slots. Then results are re-encoded with
-`owner.valueToSlot` into the caller's stack at `base` (a `valueToSlot` failure
-is also `HostTrap`). The same check applies to top-level host export calls. A
-wasm function import does not call `Instance.callFunc` at all: the interpreter
+`.foreign` entry; the importer retains the provider Core in
+`retained_imports` unless it is self). Imported tables, globals, and memories
+likewise retain a non-self provider `owner` Core. `Call.init` takes the
+resolved function type, the decoded argument `Value`s, the owner's memory, the
+host context, and the root's `exit_slot` (`&inst.exit_code`). Host funcs run
+synchronously on the interpreter's host stack. A host func may call another
+`Instance` (cross-instance linking); it must not re-enter the same instance
+(documented; no enforcement in v1). `Call.memory()` is the provider's memory
+(null when the instance has no memory); WASI handles that by returning
+`errno.FAULT`. `Call.init` seeds the result buffer with type-correct
+zero/null defaults so an unwritten slot never exposes an undefined `Value`
+tag; `setResult(i, ...)` marks bit `i` in the 32-bit `written` mask and raises
+`result_len` to cover the highest written slot; `results()` returns the
+written prefix `result_values[0..result_len]`; `complete()` is true only when
+every declared result bit is set (always true for zero results). After the
+host returns, both `invokeHostIn` and `invokeTopLevelHost` check
+`view.complete()` and return `HostTrap` when any declared result was left
+unwritten (including a gap, even though seeded zero values make the slice safe
+to inspect). Then results are re-encoded with `owner.valueToSlot` into the
+caller's stack at `base` (a `valueToSlot` failure is also `HostTrap`). A wasm
+function import does not call `Instance.callFunc` at all: the interpreter
 pushes a frame owned by the provider `Core` on the shared stack (see `call`
 and `call_indirect` above).
 
@@ -831,7 +896,7 @@ dependencies stay out of a consumer's fetch graph.
 - `test`: unit tests for both modules (`b.addTest` on the exported modules with
   passthrough args) plus a bounded fuzz smoke run of the fuzz executable with
   `--iterations 300`; `test_step` depends on all three. `zig build test
-  --summary all` reports 211 unit tests (165 + 46) and the fuzz summary.
+  --summary all` reports 216 unit tests (170 + 46) and the fuzz summary.
 - `wast`: builds `test/wast/main.zig` against the shared `wasm` module, runs it
   with cwd at the repo root and passthrough args (`zig build wast -- <paths>`,
   `just wast <paths>`).
@@ -874,17 +939,23 @@ The variadic recipes pass arguments through `-- {{ ARGS }}`.
   `funcrefs` slice is O(1) to encode and keeps the table entry at one `u64`.
   Host-facing values stay `u32` indices; the boundary re-encodes through
   relative handles so a host cannot forge a pointer.
-- Reference-counted `Core` for shared handles and failed instantiations: a
-  failed spawn or deinited instance may still have owned handles in a table or
-  global the embedder keeps. Every table/global that stores a foreign owned
-  handle retains its Core, and the last release destroys the Core; self-owned
-  handles skip the retain so a Core's own tables/globals cannot form a cycle.
+- Reference-counted `Core` with cycle collection for shared handles and failed
+  instantiations: a failed spawn or deinited instance may still have owned
+  handles in a table or global the embedder keeps, and instances can import
+  each other's functions/tables/memories in a cycle. Every table, global, and
+  imported provider retains its Core (`retained_imports` for imported
+  providers); host-owned tables/globals and the live Instance count as
+  external roots, Core-owned objects and imported providers as internal edges,
+  and self-owned handles skip the retain so a Core never retains itself.
   Failed spawns and `Instance.deinit` share the same release path: if external
   references remain, the Core first compiles an owned module copy so it can
   outlive the caller's `Module`, and an OOM on that copy keeps the reference
   (leaks safely) rather than freeing a Core whose handles are still reachable.
-  This replaces the earlier zombie/retained-table scan design and keeps the
-  common spawn path free of table scans.
+  When the last external root drops but internal references remain,
+  `collectUnreachable` mark-and-sweeps unreachable cycles, clearing edges among
+  collected Cores before destroying them. This replaces the earlier
+  zombie/retained-table scan design and keeps the common spawn path free of
+  table scans.
 - `std.Io` convenience in v1: files, stdio, clock, and random all need host
   I/O; keeping pure `Capabilities` separate preserves deterministic tests and
   embedder control while `initIo`/`bindIo` gives the one-line path.
