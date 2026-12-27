@@ -84,7 +84,9 @@ fn parseFunctionNames(payload: []const u8, names: []?[]const u8) void {
 }
 
 /// Unsigned LEB128 limited to the 5-byte u32 encoding; null when truncated,
-/// overlong, or with a high bit set in the fifth byte.
+/// overlong, or with a high bit set in the fifth byte. Custom rather than
+/// `stdx.wire.Reader.readLeb128`, which accepts zero-padded tails past the
+/// width of `u32` that the Wasm binary format rejects.
 fn readLebU32(bytes: []const u8, cursor: *usize) ?u32 {
     var result: u32 = 0;
     var byte_index: u5 = 0;

@@ -30,7 +30,7 @@ fn hostLog(call: *wasm.Call) wasm.Trap!void {
 - The embedding API is `Module`, `Instance`, `Call`, `Value`, and `Results`, with `Import` bindings for host functions, wasm functions exported by another instance (`Import.wasm_func`), globals, memories, and tables. `Instance.call` converts a tuple of Zig values, `Call.memory` reaches guest bytes, and traps carry `TrapInfo`. Tables and globals that hold another instance's funcrefs retain that instance's functions until `Table.deinit` or `Global.deinit`.
 - `wasm-wasi` supplies preview1 through `Capabilities` and `Preview1`. `Capabilities` holds args, environment, preopens, and deterministic PRNG and clock defaults; `Capabilities.initIo` or `bindIo` backs file, stdio, clock, and random calls with `std.Io`; `Preview1.imports` binds all 45 `wasi_snapshot_preview1` functions.
 - The WAST runner executes the vendored spec testsuite in `test/testsuite/` with recorded skips, and the acceptance harness builds Zig `wasm32-wasi` and `wasm32-freestanding` guests and compares WASI output with native builds.
-- `bench/` times the interpreter over fixed fixtures, and `test/fuzz/` mutates seed modules through decode, validate, spawn, and call.
+- `bench/` times the interpreter over fixed fixtures on `baskingspot/testingx`'s Go-style benchmark engine, and `test/fuzz/` mutates seed modules through decode, validate, spawn, and call.
 
 Not implemented:
 
@@ -71,7 +71,7 @@ No published guide or API reference while the package is incubating. The `//!` a
 
 Direnv loads the dev shell, which provides Zig 0.17.1 and `wasm-tools`. `just ci` runs what CI runs: `just test`, `just wast`, `just acceptance`, and `just lint`.
 
-`just wast` runs the spec suite, `just acceptance` builds and runs the Zig guests, `just bench` runs the interpreter benchmarks, and `just fuzz` runs the mutation harness.
+`just test` runs the unit tests through `baskingspot/testingx`'s runner, with a filter passed through to both test binaries (`just test -- --filter=Decoder`). `just wast` runs the spec suite, `just acceptance` builds and runs the Zig guests, `just fuzz` runs the mutation harness, and `just bench` runs the interpreter benchmarks on testingx's Go-style benchmark engine, printing `benchstat`-compatible rows; [`bench/README.md`](bench/README.md) describes the method.
 
 ## License
 

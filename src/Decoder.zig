@@ -104,6 +104,13 @@ fn sectionRank(id: SectionId) u8 {
 
 /// Bounded reader over the module bytes. `pos` and `end` are absolute module
 /// offsets, so spans and diagnostics record module offsets directly.
+///
+/// The LEB readers below stay custom rather than `stdx.wire.Reader.readLeb128`
+/// because stdx accepts a redundant zero-padded tail past the width of the
+/// type, while the Wasm binary format rejects any encoding over the per-width
+/// byte cap (5 bytes for u32 and s33, 10 for u64). Keeping them here also keeps
+/// `BadLeb128` distinct from `UnexpectedEnd` so diagnostics point at the fatal
+/// byte.
 const Cursor = struct {
     bytes: []const u8,
     pos: u32,
@@ -138,7 +145,8 @@ const Cursor = struct {
     }
 
     /// Unsigned 32-bit LEB128: at most five bytes, unused bits in the fifth
-    /// byte zero. Non-minimal encodings within the byte limit are accepted.
+    /// byte zero. Non-minimal encodings within the byte limit are accepted;
+    /// the five-byte cap is Wasm's, so stdx's reader cannot be used here.
     fn readU32(self: *Cursor) DecodeError!u32 {
         var result: u32 = 0;
         var shift: u5 = 0;
@@ -156,7 +164,8 @@ const Cursor = struct {
         return result | (@as(u32, last) << 28);
     }
 
-    /// Unsigned 64-bit LEB128: at most ten bytes.
+    /// Unsigned 64-bit LEB128: at most ten bytes. Same Wasm cap rule as
+    /// `readU32`.
     fn readU64(self: *Cursor) DecodeError!u64 {
         var result: u64 = 0;
         var shift: u6 = 0;

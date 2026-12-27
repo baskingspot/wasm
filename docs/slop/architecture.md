@@ -1,7 +1,9 @@
 # Architecture
 
 Status: settled 2026-12-26; updated for the landed runtime (reference-counted
-funcref Cores, cross-instance linking, build steps). This is
+funcref Cores, cross-instance linking, build steps) and the stdx/testingx
+adoption (stdx UTF-8 name validation, testingx test runner, testingx Go-style
+benchmarks). This is
 the internal contract for the decoder, validator, instance, interpreter,
 embedding surface, WASI host, and WAST runner. Where this file and the code
 disagree, the code is right only after this file changes on purpose. Scope and
@@ -44,12 +46,12 @@ live in [wast-scope.md](wast-scope.md).
   on the shared stack instead of through an `Instance.callFunc` re-entry.
 - Fuel: one unit per instruction, charged on the executing frame's owning
   `Core.fuel_remaining`; the synthetic measurement in `bench/fuel.zig` (method
-  in `bench/README.md`, recorded runs in
-  [results/bench-20261226.md](results/bench-20261226.md) and
-  [results/perf-20261226.md](results/perf-20261226.md)) puts the median paired
-  overhead around zero (recorded medians -0.10% and -0.04%; run-level noise is
-  a few percent), well under the 10% threshold. Keep per-instruction fuel;
-  revisit only if a median clears 10%.
+  in `bench/README.md`, recorded run in
+  [results/bench-20261226.md](results/bench-20261226.md)) puts the overhead
+  near zero (default run +0.75% to +0.98%, repeated `--count=5` medians -0.15%
+  and -1.47%, the noise floor of comparing separate benchmark rows), well
+  under the 10% threshold. Keep per-instruction fuel; revisit only if a
+  median clears 10%.
 - Core lifetime: `Core` is heap-allocated, stable across `Instance` moves, and
   reference counted (`refs` total, `external_refs` roots). It owns the spawn
   `gpa`, `limits`, remaining fuel, index-space arrays, `funcrefs`, dropped
@@ -75,10 +77,13 @@ src/interpreter.zig, numeric.zig           -> executes frames on *Instance
 src/Instance.zig, Module.zig, root.zig     -> public surface
 src/wasi/{root,abi,Capabilities,Fd,Preview1}.zig -> wasm-wasi module
 test/wast/{main,runner,script,sexpr}.zig, test/acceptance/*, test/fuzz/*,
-bench/*                                     -> developer only
+bench/{bench,fuel}.zig, bench/fixtures/*       -> developer only
 ```
 
-`wasm` never imports `wasm-wasi`. The decoder is section-level only and does
+`wasm` never imports `wasm-wasi`, and `wasm-wasi` imports `wasm`. The `wasm`
+module imports `baskingspot/stdx` v0.11.0 for UTF-8 name validation
+(`stdx.utf8.validUpTo` in `Decoder.zig` and `Name.zig`); consumers resolve it
+through the module. The decoder is section-level only and does
 not decode function bodies; validator decodes and type-checks bodies once; the
 interpreter never parses wasm binary bytes. `Funcref.zig` has no dependency on
 `Instance.zig`: it defines handles, `Ops{retain(context, external),
@@ -585,13 +590,18 @@ work. Deterministic and observable through `Instance.fuel()`. The per-block
 `cost` fallback in `ValidatedFn` is not implemented because the synthetic
 measurement in `bench/fuel.zig` (method in `bench/README.md`, numbers in
 [results/bench-20261226.md](results/bench-20261226.md)) stayed far below the
-10% threshold (median paired overhead around zero; the worst recorded run-level
-outlier was 5.86% on a noisy machine, and 10 of 12 recorded body medians were
-within 0.6% of zero). The later ReleaseFast interpreter measurements in
+10% threshold (default run +0.75% to +0.98%, repeated `--count=5` medians
+-0.15% and -1.47%). The testingx harness reports the `With` and `Without`
+bodies as separate benchmarks rather than paired samples in one timed loop,
+so a single run is noisy; use `--count=N` and `benchstat` before reading a
+percent. The earlier ReleaseFast interpreter measurements in
 [results/perf-20261226.md](results/perf-20261226.md) (300-347 MIPS,
-2.88-3.33 ns/instr after caching `vfn` and passing `*const Instr`) do not
-change that decision; re-measure the real interpreter on the same fixtures
-before adding per-block costs if a median ever clears 10%.
+2.88-3.33 ns/instr after caching `vfn` and passing `*const Instr`) are a
+historical pre-testingx harness record and do not change that decision; the
+current recorded run measured 285.57-324.79 MIPS, 3.079-3.502 ns/instr
+([results/bench-20261226.md](results/bench-20261226.md)). Re-measure the real
+interpreter on the same fixtures before adding per-block costs if a median
+ever clears 10%.
 
 NaN and float semantics: all NaN-producing arithmetic, `sqrt`, `min`, `max`,
 `nearest`, `ceil`, `floor`, `trunc`, `promote`, `demote` return canonical NaN
@@ -873,43 +883,76 @@ embedder reads `exitCode()`.
   `zig build acceptance` cross-compiles guests with `wasm32-wasi`/
   `wasm32-freestanding` at `lime1` `-O ReleaseSmall`, builds the native
   counterparts, runs all of them, and prints `acceptance: 3/3 passed`.
-- Test plan: unit tests colocated in each file (`zig build test`); fuzz smoke
-  in `test` (300 iterations); full mutation fuzzing in `test/fuzz/` (fixed-seed
-  PRNG over a seed corpus plus random/truncated buffers; decode -> validate ->
-  spawn -> call under fixed limits; only error/trap returns are acceptable;
-  leak-checked under `std.testing.allocator`, with same-input determinism
-  checks and `--iterations N`, `--seed N`, `--verbose`, `--no-leaks`); benchmark
-  in `bench/` (`bench/main.zig` fixtures, compile/spawn cost, `--iterations`,
-  `--trials`, `--filter`; `bench/fuel.zig` synthetic fuel overhead). Recorded
-  runs: [results/bench-20261226.md](results/bench-20261226.md) (Debug vs
-  ReleaseFast module and fuel overhead) and
-  [results/perf-20261226.md](results/perf-20261226.md) (H1/H2 kept: 300-347
-  MIPS, 2.88-3.33 ns/instr on the five fixtures).
+- Test plan: unit tests colocated in each file (`zig build test`), both module
+  test binaries running through `baskingspot/testingx` v0.6.0's simple test
+  runner (`--allow-empty-filter` plus passthrough args); fuzz smoke in `test`
+  (300 iterations, the built-in exe runner); full mutation fuzzing in
+  `test/fuzz/` (fixed-seed PRNG over a seed corpus plus random/truncated
+  buffers; decode -> validate -> spawn -> call under fixed limits; only
+  error/trap returns are acceptable; leak-checked under
+  `std.testing.allocator`, with same-input determinism checks and
+  `--iterations N`, `--seed N`, `--verbose`, `--no-leaks`); benchmark in
+  `bench/` through testingx's Go-style benchmark engine: `bench/bench.zig`
+  registers 11 benchmarks (NumericLoop, CallLoop, MemoryLoop, DispatchLoop,
+  BulkLoop, Compile, Spawn, FuelAddWith, FuelAddWithout, FuelMulWith,
+  FuelMulWithout) over fixtures embedded with `@embedFile`, with metrics
+  `wasm_instr/op` and `sim_instr/op`; `bench/fuel.zig` is a helper carrying
+  the synthetic fuel bodies' single-body `run`/`verify` entry points; the old
+  `bench/main.zig` driver is gone. Recorded run:
+  [results/bench-20261226.md](results/bench-20261226.md) (benchfmt output,
+  285.57-324.79 MIPS, fuel overhead under threshold);
+  [results/perf-20261226.md](results/perf-20261226.md) is a historical record
+  from the pre-testingx harness (H1/H2 kept: 300-347 MIPS, 2.88-3.33 ns/instr
+  on the five fixtures).
+
+## Dependencies and dev tooling (`build.zig.zon`)
+
+- `baskingspot/stdx` v0.11.0: not lazy. The `wasm` module imports it for UTF-8
+  name validation (`stdx.utf8.validUpTo` in `Decoder.zig` and `Name.zig`), and
+  a consumer resolves it through the `wasm` module rather than declaring it
+  directly. The core still does no I/O, reads no clock, and takes no allocator
+  except at instantiation.
+- `baskingspot/testingx` v0.6.0: `.lazy = true`, developer-only. Provides the
+  simple test runner both module test binaries run through, and the Go-style
+  benchmark engine behind `just bench` (`testingx.addBench`).
+- LEB128 decoders stay custom (`Decoder.zig` `Cursor.readU32`/`readU64`/
+  `readSigned`, `Name.zig` `readLebU32`) because `stdx.wire` does not enforce
+  Wasm's per-width byte cap; see Open-decision rationale.
 
 ## Build and dev steps (`build.zig`, `justfile`)
 
-`build.zig` exports two modules: `wasm` (`src/root.zig`) and `wasm-wasi`
-(`src/wasi/root.zig`, importing `wasm`). If `b.pkg_hash.len != 0` (a consumer
-fetching the package) it returns before declaring any dev step, so dev
-dependencies stay out of a consumer's fetch graph.
+`build.zig` exports two modules: `wasm` (`src/root.zig`, importing
+`baskingspot/stdx` v0.11.0) and `wasm-wasi` (`src/wasi/root.zig`, importing
+`wasm`). If `b.pkg_hash.len != 0` (a consumer fetching the package) it returns
+before declaring any dev step, so dev dependencies stay out of a consumer's
+fetch graph; `testingx` is loaded with `b.dependencyLazy` (null on the first
+configure pass, fetched by the build runner and the script rerun).
 
-- `test`: unit tests for both modules (`b.addTest` on the exported modules with
-  passthrough args) plus a bounded fuzz smoke run of the fuzz executable with
-  `--iterations 300`; `test_step` depends on all three. `zig build test
-  --summary all` reports 216 unit tests (170 + 46) and the fuzz summary.
+- `test`: both module test binaries (`b.addTest` on the exported modules) run
+  through testingx's simple runner (`.{ .path = dep.path("src/runner.zig"),
+  .mode = .simple }`) with `--allow-empty-filter` and `addPassthruArgs()`, so
+  one filter can be forwarded to both suites (`zig build test --
+  --filter=Decoder`; test output is plain text on stderr), plus a bounded fuzz
+  smoke run of the fuzz executable with `--iterations 300`; `test_step`
+  depends on all three. `zig build test --summary all` reports 216 unit tests
+  (170 + 46) and the fuzz summary. The fuzz smoke stays a built-in runner
+  executable, not testingx.
 - `wast`: builds `test/wast/main.zig` against the shared `wasm` module, runs it
   with cwd at the repo root and passthrough args (`zig build wast -- <paths>`,
   `just wast <paths>`).
 - `acceptance`: builds the three guests for wasm targets and the two WASI
   guests natively, builds `run_wasm` and `check`, and runs `check` with all six
   artifact paths.
-- `bench`: builds `bench/main.zig` with its own internal ReleaseFast module
-  (`const bench_mod = b.createModule(.{ .root_source_file =
-  b.path("src/root.zig"), .target = target, .optimize = .ReleaseFast })`) and
-  imports `bench_mod` into the bench executable, so both the harness and the
-  interpreter it times are ReleaseFast whatever `-Doptimize` says. It runs
-  with cwd at the repo root and passthrough args (`just bench
-  --filter=memory --iterations=50000`).
+- `bench`: guarded by `b.lazyImport(@This(), "testingx")`, calls
+  `testingx.addBench` with root `bench/bench.zig` and a dedicated `bench_mod`
+  over `src/root.zig` at `.optimize = .fast` (importing `stdx` too). testingx
+  builds the suite fast and keeps each imported module's optimize mode, so
+  `-Doptimize` does not change what is measured; sharing the `mod` would time
+  safety-checked code against fast baselines. It runs with cwd at the repo
+  root and passthrough args (`just bench --benchtime=250ms --filter=Numeric`,
+  `zig build bench -- --benchtime=8x --count=1`), emitting benchfmt rows
+  compatible with `benchstat` and the `wasm_instr/op` / `sim_instr/op`
+  metrics.
 - `fuzz`: builds `test/fuzz/main.zig` with the shared module and the standard
   `-Doptimize` (Debug by default, safety checks on), runs with passthrough args
   (`just fuzz --iterations 10000`).
@@ -962,6 +1005,12 @@ The variadic recipes pass arguments through `-- {{ ARGS }}`.
 - Name section in v1: function names are cheap to parse from owned bytes and
   make `Diagnostics`/trap reports useful; trap info stays index+offset so the
   parser cannot affect runtime behavior.
+- Custom LEB128 readers: `stdx.wire.Reader.readLeb128` accepts a redundant
+  zero-padded tail past the width of the type, while the Wasm binary format
+  rejects any encoding over the per-width byte cap (5 bytes for u32/s33, 10 for
+  u64). The `Cursor` readers in `Decoder.zig` and `readLebU32` in `Name.zig`
+  enforce the cap themselves and keep `BadLeb128` distinct from
+  `UnexpectedEnd`, so diagnostics record the fatal byte offset.
 
 ## Worker file ownership
 
@@ -981,7 +1030,7 @@ against this contract before those landed. Changes to this contract go through
 | embedding API | `src/root.zig`, `src/Trap.zig`, `src/Value.zig`, `src/Import.zig`, `src/Call.zig`, `src/Module.zig`, `src/Name.zig`, `test/fuzz/`, `build.zig` |
 | WASI host     | `src/wasi/root.zig`, `src/wasi/abi.zig`, `src/wasi/Capabilities.zig`, `src/wasi/Fd.zig`, `src/wasi/Preview1.zig`, `test/acceptance/`           |
 | WAST runner   | `test/wast/{main,runner,script,sexpr}.zig`, `docs/slop/wast-skip.txt`, `docs/slop/wast-scope.md`, `justfile`, `test/testsuite/`                |
-| benchmarks    | `bench/main.zig`, `bench/fuel.zig`, `bench/fixtures/`, `bench/README.md`, `docs/slop/results/{bench,perf}-20261226.md`                         |
+| benchmarks    | `bench/bench.zig`, `bench/fuel.zig`, `bench/fixtures/`, `bench/README.md`, `docs/slop/results/{bench,perf}-20261226.md`                        |
 
 `build.zig` owns all dev steps (`test`, `wast`, `acceptance`, `bench`, `fuzz`)
 as described above. `zig build test` must not depend on `test/testsuite/` being

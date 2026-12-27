@@ -14,3 +14,7 @@ All notable changes to wasm are recorded here. The format follows
 - `wasm-wasi` provides WASI preview1 through `Capabilities` and `Preview1`, with `Capabilities.initIo` and `bindIo` for `std.Io` and deterministic PRNG and clock defaults.
 - `just wast` runs the WAST conformance suite over the vendored spec testsuite, and `just acceptance` runs Zig `wasm32-wasi` and `wasm32-freestanding` guests under `wasm` and `wasm-wasi`.
 - `just bench` runs the interpreter benchmarks and `just fuzz` mutates seed modules through decode, validate, spawn, and call.
+
+### Changed
+
+- `wasm` now depends on `baskingspot/stdx` v0.11.0 for UTF-8 name validation (consumers fetch it automatically; no API change), and development uses `baskingspot/testingx` v0.6.0 for the test runner and Go-style benchmarks (`just bench` emits benchfmt, `benchstat`-compatible rows).
