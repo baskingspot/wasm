@@ -49,6 +49,7 @@ pub const ValidateError = error{
     UnknownGlobal,
     UnknownLocal,
     UnknownLabel,
+    DataCountRequired,
     UnknownDataSegment,
     UnknownElemSegment,
     ImmutableGlobal,
@@ -1152,7 +1153,7 @@ const Context = struct {
 
     fn requireData(self: *Context, idx: u32, ec: ErrCtx, off: u32) ValidateError!void {
         if (self.raw.data_count == null)
-            return ec.fail(error.UnknownDataSegment, off, "data count section required");
+            return ec.fail(error.DataCountRequired, off, "data count section required");
         if (idx >= self.data_bound) return ec.fail(
             error.UnknownDataSegment,
             off,
@@ -1360,6 +1361,24 @@ const FnValidator = struct {
         try self.popExpect(valOf(t));
     }
 
+    /// Checks the top `types.len` operands against `types` without consuming
+    /// them. Reads past the frame height in unreachable code yield `unknown`,
+    /// which matches any type.
+    fn checkTopVals(self: *FnValidator, types: []const Valtype) ValidateError!void {
+        const frame = self.ctrls.items[self.ctrls.items.len - 1];
+        const avail = self.vals.items.len - @as(usize, frame.height);
+        var i: usize = 0;
+        while (i < types.len) : (i += 1) {
+            if (i >= avail) {
+                if (frame.unreachable_code) continue;
+                return self.ec.fail(error.StackUnderflow, self.cur_offset, "stack underflow");
+            }
+            const actual = self.vals.items[self.vals.items.len - 1 - i];
+            if (actual != .unknown and actual != valOf(types[types.len - 1 - i]))
+                return self.ec.fail(error.TypeMismatch, self.cur_offset, "type mismatch");
+        }
+    }
+
     fn popVals(self: *FnValidator, types: []const Valtype) ValidateError!void {
         var i = types.len;
         while (i > 0) {
@@ -1563,16 +1582,20 @@ const FnValidator = struct {
         const end_pos = self.cursor.pos;
         self.cursor.pos = arms_pos;
         const start = math.cast(u32, self.br_table.items.len) orelse return error.OutOfMemory;
+        try self.popExpect(.i32);
         k = 0;
         while (k < count) : (k += 1) {
             const depth = try self.cursor.u32Leb();
             const frame = try self.resolveLabel(depth);
-            if (!mem.eql(Valtype, labelTypes(frame), default_types))
+            const types = labelTypes(frame);
+            // Every label must match the default label's arity; differing
+            // value types are only rejected where the stack is concrete.
+            if (types.len != default_types.len)
                 return self.ec.fail(error.TypeMismatch, off, "br_table labels must agree");
+            try self.checkTopVals(types);
             try self.br_table.append(self.arena, frame.target);
         }
         self.cursor.pos = end_pos;
-        try self.popExpect(.i32);
         try self.popVals(default_types);
         self.markUnreachable();
         try self.emit(.br_table, off, .{ .br_table = .{
@@ -2644,12 +2667,42 @@ test "br_if and br_table targets" {
     try testing.expectEqual(Target{ .pc = 7, .height = 0, .arity = 1 }, g.targets[1]);
     try testing.expectEqual(Target{ .pc = 8, .height = 0, .arity = 1 }, g.targets[0]);
 
-    // Label type mismatch across br_table arms.
+    // Label type mismatch across br_table arms: the concrete f32 label value
+    // does not match the i32 expected by arm 0.
     const vv: FuncType = .{ .params = &.{}, .results = &.{.i32} };
     try expectBodyError(
         error.TypeMismatch,
         vv,
-        "\x02\x7f\x02\x7e\x41\x00\x0e\x01\x00\x01\x0b\x0b\x0b",
+        "\x02\x7f\x02\x7e\x43\x00\x00\x00\x00\x41\x00\x0e\x01\x00\x01\x0b\x0b\x0b",
+    );
+}
+
+test "br_table compares label types against the operand stack" {
+    var arena_state: Arena = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const vf: FuncType = .{ .params = &.{}, .results = &.{} };
+
+    // Differing label types are valid where the stack is polymorphic: both
+    // blocks are targeted by an unreachable br_table.
+    const vm = try validateOne(
+        arena,
+        vf,
+        "\x02\x7c\x02\x7d\x00\x41\x01\x0e\x01\x00\x01\x0b\x1a" ++
+            "\x44\x00\x00\x00\x00\x00\x00\x00\x00\x0b\x1a\x0b",
+    );
+    const f = vm.funcs[0];
+    // code: 0 block(f64), 1 block(f32), 2 unreachable, 3 i32.const, 4 br_table
+    try testing.expectEqual(Op.br_table, f.code[4].op);
+    try testing.expectEqual(@as(u32, 2), f.br_table[0]);
+    try testing.expectEqual(@as(u32, 1), f.code[4].imm.br_table.default);
+
+    // Label arity must match the default label even on a polymorphic stack:
+    // arm 0 targets a void block, the default an f32 block.
+    try expectBodyError(
+        error.TypeMismatch,
+        vf,
+        "\x02\x40\x02\x7d\x00\x41\x01\x0e\x02\x00\x01\x00\x0b\x1a\x0b\x0b",
     );
 }
 
@@ -2791,7 +2844,7 @@ test "bulk memory instructions" {
     const init_body = "\x41\x00\x41\x00\x41\x00\xfc\x08\x00\x00\x0b";
     raw.codes = &[_]RawModule.CodeEntry{testCode(init_body)};
     raw.data_count = null;
-    try testing.expectError(error.UnknownDataSegment, validate(arena, &raw, null));
+    try testing.expectError(error.DataCountRequired, validate(arena, &raw, null));
 
     raw.data_count = 1;
     const vm = try validate(arena, &raw, null);

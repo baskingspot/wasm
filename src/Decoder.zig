@@ -67,6 +67,7 @@ pub const DecodeError = error{
     Memory64Unsupported,
     UnsupportedExternRef,
     DataCountMismatch,
+    DataCountRequired,
     OutOfMemory,
 };
 
