@@ -213,14 +213,16 @@ pub const Core = struct {
 };
 
 /// Active call frame. `inst` is the owning instance's stable core; `func` is
-/// its function index, `base` is the frame's slot 0 on the root stack, and
-/// `local_count` covers params and declared locals.
+/// its function index, `vfn` is the validated body resolved when the frame was
+/// pushed, `base` is the frame's slot 0 on the root stack, and `local_count`
+/// covers params and declared locals.
 pub const Frame = struct {
     inst: *Core,
-    func: u32,
+    vfn: *const ValidatedFn,
     pc: u32,
     base: u32,
     local_count: u32,
+    func: u32,
 };
 
 gpa: Allocator,
@@ -741,6 +743,7 @@ fn pushResolvedWasmFrame(self: *Instance, resolved: WasmResolved) Trap!void {
     self.sp = local_end;
     self.frames[depth] = .{
         .inst = owner,
+        .vfn = vfn,
         .func = resolved.func_index,
         .pc = 0,
         .base = base,

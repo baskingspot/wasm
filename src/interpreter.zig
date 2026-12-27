@@ -41,13 +41,12 @@ const value_mod = @import("Value.zig");
 pub fn run(inst: *Instance) Trap!void {
     while (inst.fp > 0 and inst.exit_code == null) {
         const frame = &inst.frames[inst.fp - 1];
-        const owner = frame.inst;
-        const vfn = bodyOf(owner, frame.func);
+        const vfn = frame.vfn;
         if (frame.pc >= vfn.code.len) {
             returnFromFrame(inst, frame, vfn);
             continue;
         }
-        const instr = vfn.code[frame.pc];
+        const instr = &vfn.code[frame.pc];
         if (inst.fuel_remaining == 0) {
             inst.trap_info = .{ .function = frame.func, .offset = instr.offset };
             return error.FuelExhausted;
@@ -61,17 +60,7 @@ pub fn run(inst: *Instance) Trap!void {
     }
 }
 
-fn bodyOf(owner: *const Core, func_index: u32) *const ValidatedFn {
-    // Frames are only pushed for the ultimate wasm owner, so `.foreign` and
-    // `.host` entries never reach here.
-    const fn_index = switch (owner.funcs[func_index]) {
-        .wasm => |index| index,
-        .host, .foreign => unreachable,
-    };
-    return &owner.module.validated.funcs[fn_index];
-}
-
-fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: Instr) Trap!void {
+fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: *const Instr) Trap!void {
     const owner = frame.inst;
     switch (instr.op) {
         .unreachable_ => return error.Unreachable,
@@ -212,7 +201,7 @@ fn callIndirect(inst: *Instance, frame: *Frame, imm: @FieldType(Imm, "call_indir
 
 // ---- Table and bulk-table operations ----
 
-fn tableOp(inst: *Instance, frame: *Frame, instr: Instr) Trap!void {
+fn tableOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
     const owner = frame.inst;
     switch (instr.op) {
         .table_get => {
@@ -309,7 +298,7 @@ fn tableCopy(inst: *Instance, frame: *Frame, imm: Imm) Trap!void {
 
 const MemoryRange = struct { memory: *Memory, start: usize };
 
-fn memoryOp(inst: *Instance, frame: *Frame, instr: Instr) Trap!void {
+fn memoryOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
     const owner = frame.inst;
     const memarg = switch (instr.imm) {
         .memarg => |value| value,
@@ -477,7 +466,7 @@ fn memoryFill(inst: *Instance, owner: *const Core) Trap!void {
 
 // ---- Numeric and constant operations ----
 
-fn arithmetic(inst: *Instance, instr: Instr) Trap!void {
+fn arithmetic(inst: *Instance, instr: *const Instr) Trap!void {
     const op = instr.op;
     switch (op) {
         .i32_const => push(inst, @as(u32, @bitCast(instr.imm.i32))),
