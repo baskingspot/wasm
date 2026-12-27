@@ -93,7 +93,11 @@ fn parseUnsigned(text: []const u8) !u64 {
 
 fn parseArgs(args: []const []const u8) !Options {
     var options: Options = .{};
+    // `just bench -- --filter=x` forwards the literal `--` as a passthrough
+    // argument, so the binary sees `--` before its real flags. Skip exactly
+    // one leading `--` so both spellings work.
     var i: usize = 1;
+    if (args.len > 1 and std.mem.eql(u8, args[1], "--")) i = 2;
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {

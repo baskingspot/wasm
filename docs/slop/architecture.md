@@ -1,7 +1,7 @@
 # Architecture
 
-Status: settled 2026-12-26; updated for the landed runtime (funcref handles,
-cross-instance linking, retained failed instantiations, build steps). This is
+Status: settled 2026-12-26; updated for the landed runtime (reference-counted
+funcref Cores, cross-instance linking, build steps). This is
 the internal contract for the decoder, validator, instance, interpreter,
 embedding surface, WASI host, and WAST runner. Where this file and the code
 disagree, the code is right only after this file changes on purpose. Scope and
@@ -18,13 +18,19 @@ live in [wast-scope.md](wast-scope.md).
 - Stack: one shared untyped `[]u64` value/locals stack and one `[]Frame` frame
   stack per root instance. Frames carry their owning instance's `Core`, so a
   function imported from or reached through another instance runs on the
-  caller's stack and charges the root instance's fuel.
+  caller's stack; each instruction charges `frame.inst.fuel_remaining`, so a
+  cross-instance callee spends its own owner's fuel, and the callee's owner
+  limits (`max_call_depth`, `max_values`) are checked as well as the root
+  stack's capacity.
 - Funcref values: the host boundary uses `FuncRef = u32` (an instance function
   index); inside the runtime a table/global/stack slot holds a 64-bit
   `Funcref.Handle` from `src/Funcref.zig`. Zero is `null`; owned handles are
-  aligned pointers into the owning instance's `Core.funcrefs`; relative handles
-  (`(index << 1) | 1`) carry a function index in the reading instance's space
-  at host/global boundaries.
+  aligned pointers to `Funcref.Obj{ instance, func_index, ops }` blocks in the
+  owning instance's `Core.funcrefs`; relative handles (`(index << 1) | 1`)
+  carry a function index in the reading instance's space at host/global
+  boundaries. A `Core` is reference counted; tables and globals holding
+  foreign owned handles retain its Core via `Funcref.retain`/`release`, and
+  self-owned handles skip the reference to avoid cycles.
 - NaN: every NaN-producing float op canonicalizes to canonical NaN; bitwise
   ops (`abs`, `neg`, `copysign`) preserve payload; loads/stores/consts keep
   bits. Deterministic across hosts.
@@ -33,13 +39,21 @@ live in [wast-scope.md](wast-scope.md).
   import uses `Import.wasm_func: ?WasmFunc{ target: *anyopaque, func_index }`
   pointing at the provider instance's stable `Core`, so the call runs directly
   on the shared stack instead of through an `Instance.callFunc` re-entry.
-- Fuel: one unit per instruction, charged on the root instance's
-  `fuel_remaining`; the synthetic measurement in `bench/fuel.zig` (method in
-  `bench/README.md`, recorded run in
-  [results/bench-20261226.md](results/bench-20261226.md)) puts the median
-  paired overhead around zero (recorded medians -0.10% and -0.04%; run-level
-  noise is a few percent), well under the 10% threshold. Keep per-instruction
-  fuel; revisit only if a median clears 10%.
+- Fuel: one unit per instruction, charged on the executing frame's owning
+  `Core.fuel_remaining`; the synthetic measurement in `bench/fuel.zig` (method
+  in `bench/README.md`, recorded runs in
+  [results/bench-20261226.md](results/bench-20261226.md) and
+  [results/perf-20261226.md](results/perf-20261226.md)) puts the median paired
+  overhead around zero (recorded medians -0.10% and -0.04%; run-level noise is
+  a few percent), well under the 10% threshold. Keep per-instruction fuel;
+  revisit only if a median clears 10%.
+- Core lifetime: `Core` is heap-allocated, stable across `Instance` moves, and
+  reference counted (`refs`). It owns the spawn `gpa`, `limits`, remaining
+  fuel, index-space arrays, `funcrefs`, dropped flags, and defined
+  globals/tables/memory; the `Instance` owns only the value/frame stacks and
+  one Core reference. When the last reference drops, `Core.destroy` frees all
+  of it, including a compiled module copy made when the Core outlives the
+  caller's `Module`.
 - `std.Io` convenience for WASI ships in v1 (`Capabilities.initIo`/`bindIo`).
 - Name section: function-name subsection parsed at compile; trap info itself
   stays `(function index, byte offset)`.
@@ -61,9 +75,11 @@ bench/*                                     -> developer only
 `wasm` never imports `wasm-wasi`. The decoder is section-level only and does
 not decode function bodies; validator decodes and type-checks bodies once; the
 interpreter never parses wasm binary bytes. `Funcref.zig` has no dependency on
-`Instance.zig`: it defines handles and opaque `Obj{ instance: *anyopaque,
-func_index: u32 }` so the instance layer can store its `Core` pointer without a
-cycle.
+`Instance.zig`: it defines handles, `Ops{retain, release}`, and opaque
+`Obj{ instance: *anyopaque, func_index: u32, ops: *const Ops }` so the instance
+layer can store and refcount its `Core` without a cycle. `Table.zig` and
+`Global.zig` store an `owner: ?*anyopaque` and retain/release foreign owned
+handles through `Ops` instead of importing `Instance`.
 
 ## Public API (module `wasm`, `src/root.zig`)
 
@@ -126,8 +142,10 @@ handles (`Funcref.relative`: `(index << 1) | 1`), so a value crossing a host
 call or global boundary does not name another instance's memory. Inside the
 runtime, `Instance.valueToSlot`/`slotToValue` and `Core.funcRefHandle` turn a
 `FuncRef` into an owned handle into the owning `Core.funcrefs` slice, and
-`Funcref.index` / `Funcref.obj` decode either form back. Externref is rejected
-by the validator.
+`Funcref.index` / `Funcref.obj` / `Funcref.owner` decode either form back.
+`Funcref.retain`/`release` are no-ops for null and relative handles and call
+the owning `Obj.ops` hooks for owned handles. Externref is rejected by the
+validator.
 
 `Instance.call` accepts a tuple of literals or `Value`s, or a `[]const Value`.
 Comptime conversion: `Value` as-is, `comptime_int` -> `.i32` (compile error if
@@ -180,8 +198,10 @@ decoder's externref error; the validator reports `ExternRefUnsupported`.
 `Diagnostics = struct { offset: u32 = 0, function: ?u32 = null, detail: ?[]const u8 = null }`.
 `offset` is an absolute byte offset in the module bytes (0 when not applicable);
 `function` is the module function index (imports counted) for body errors and
-start traps; `detail` is a static string, never allocated. `Module.compile`
-and `Instance.spawn` fill the caller-supplied `Diagnostics` on error.
+for a start trap the spawn sets it from `trap_info.function` (the trapping
+function, which may be a callee of `start`, not the start index itself);
+`detail` is a static string, never allocated. `Module.compile` and
+`Instance.spawn` fill the caller-supplied `Diagnostics` on error.
 
 `TrapInfo = struct { function: u32 = 0, offset: u32 = 0 }`. `offset` is the
 absolute byte offset in the module bytes of the trapping `Instr`; a host trap
@@ -324,14 +344,23 @@ subsection (duplicate/invalid subsections are ignored, never fatal).
 
 ## Instance and runtime (`Instance.zig`, `interpreter.zig`, `numeric.zig`)
 
-`Instance` owns everything it allocates from the spawn `gpa`; `deinit` frees
-it. It borrows `module` for its lifetime (documented: instance must not outlive
-module). `Instance` values are returned and stored by value, so their address
-moves; owned funcref handles point at a separate stable heap block, `Core`:
+`Instance` borrows its `Module` for its lifetime and owns only the execution
+stacks (`values`, `frames`), caller-visible state (`trap_info`, `exit_code`),
+and a reference to a heap-allocated, stable `Core`. The Core owns every other
+runtime resource: `gpa`, `limits`, `refs`, `fuel_remaining`, the
+function/global/table index-space arrays, `funcrefs`, `data_dropped`,
+`elem_dropped`, and the defined memory/tables/globals. `Instance` values are
+returned and stored by value, so owned funcref handles point at the stable
+`Core` and its `funcrefs` slice, not at the `Instance`:
 
 ```zig
 pub const Core = struct {
     module: *const Module,
+    owned_module: ?*Module = null, // compiled copy if the Core outlives caller's Module
+    gpa: Allocator,
+    limits: Limits,
+    refs: u32 = 1,
+    fuel_remaining: u64,
     memory_ptr: ?*Memory,
     tables: []*Table,
     globals: []*Global,
@@ -339,29 +368,49 @@ pub const Core = struct {
     funcrefs: []Funcref.Obj,       // one Obj per function index; handles point here
     data_dropped: []bool,
     elem_dropped: []bool,
-    escaped: bool = false,         // an owned handle was handed out
+    pub fn retainRef(self: *Core) void;      // refs += 1
+    pub fn releaseRef(self: *Core) void;     // refs -= 1; destroy at 0
+    pub fn ensureOwnedModule(self: *Core) bool; // compile a Core-owned Module copy
     pub fn resolveFunc(self: *Core, index: u32) ?Resolved;
     pub fn funcRefHandle(self: *Core, index: u32) ?u64;
     pub fn valueToSlot(self: *Core, value: Value) error{TypeMismatch}!u64;
     pub fn slotToValue(self: *const Core, valtype: Valtype, slot: u64) Value;
     pub fn elemSlot(self: *Core, expr: ElemExpr) u64;
+    // destroy() (private) frees defined resources, arrays, funcrefs, owned_module, self
 };
 ```
+
+`Core` is reference counted from the initial spawn reference plus one
+reference for every table or global (owned by another Core, or host-created)
+that stores one of its owned handles. `retainRef`/`releaseRef` are wired into
+`Funcref.Ops` as `core_ops` (`coreRetainOpaque`/`coreReleaseOpaque`), which
+each `Funcref.Obj` points at. `destroy` deinits and destroys defined globals,
+memory, and tables (their deinits release handles from other Cores), frees the
+index-space arrays and dropped flags, frees `funcrefs`, deinits and destroys
+`owned_module` if present, then destroys the Core itself. Execution stacks are
+not in the Core and are freed by `Instance.deinit`. `ensureOwnedModule`
+compiles a fresh copy of the module bytes from `gpa` (once) and points
+`module` at it so the Core remains valid after the embedder drops its
+`Module`; it returns false on allocation failure.
 
 The `Instance` fields visible to the interpreter:
 
 ```zig
 gpa: Allocator, module: *const Module, limits: Limits,
 memory_ptr: ?*Memory,            // defined or imported; cap = min(decl, limits.max_pages)
-tables: []*Table,                // defined allocated by the instance, imported borrowed
-globals: []*Global,              // defined owned by the instance, imported borrowed
+tables: []*Table,                // defined allocated and owned by Core, imported borrowed
+globals: []*Global,              // defined allocated and owned by Core, imported borrowed
 funcs: []FuncEntry,              // instance function index space
 data_dropped: []bool, elem_dropped: []bool,
 values: []u64, sp: u32,          // unified locals + operand stack, len == limits.max_values
 frames: []Frame, fp: u32,        // len == limits.max_call_depth
-fuel_remaining: u64, trap_info: TrapInfo, exit_code: ?u32,
+trap_info: TrapInfo, exit_code: ?u32,
 core: *Core, funcrefs: []Funcref.Obj,
 ```
+
+`Instance.fuel()` returns `core.fuel_remaining`; fuel is not duplicated on the
+`Instance`. `Instance` fields mirror the Core's resources for the interpreter,
+but every cross-instance lookup uses the frame's `Core`.
 
 `FuncEntry = union(enum) { host: HostBinding, wasm: u32, foreign: Foreign }`:
 `HostBinding = struct { function: HostFn, context: ?*anyopaque, type_index: u32 }`;
@@ -378,58 +427,73 @@ the owning `Core`, the `HostBinding` or validated indices, and the resolved
 base: u32, local_count: u32, func: u32 }`: `inst` is the owning instance's
 core; `vfn` is the validated body resolved when the frame is pushed; `func` is
 that core's function index, kept for `TrapInfo`. Every frame resolves memory,
-tables, globals, and functions through `frame.inst`, so a cross-instance
-function or `call_indirect` callee runs with its own instance's resources on
-the caller's stack, and the interpreter fetches `frame.vfn` without re-walking
-the `.foreign` chain on every instruction.
+tables, globals, functions, limits, and fuel through `frame.inst`, so a
+cross-instance function or `call_indirect` callee runs with its own instance's
+resources and limits on the caller's stack, and the interpreter fetches
+`frame.vfn` without re-walking the `.foreign` chain on every instruction.
 
 Spawn order: resolve imports in module order with spec matching rules (exact
 kind; func arity/types; global valtype+mutability; memory/table limits
 compatible with declared min/max); build function/global/memory/table index
-spaces; allocate `funcrefs` (`Funcref.Obj{ instance = core, func_index = i }`
-for every function index); initialize defined globals in
-order (storing raw slots so owned handles from `ref.func` and imported funcref
-globals survive); allocate memory at initial pages (zeroed) and tables at
-initial size (zero handles); apply active element then data segments
-(out-of-bounds -> `TableOutOfBounds`/`MemoryOutOfBounds` with `Diagnostics`);
-mark active segments dropped; allocate stack/frame arrays; run `start` if
-present. Limits: initial pages/elements above the cap ->
-`MemoryLimitExceeded`/`TableLimitExceeded`. Imported memory or table whose
-current size exceeds the instance cap is the same error. A wasm function import
-is checked at link time: its provider `Core` must be non-null and its
-`func_types[func_index]` must equal the importer's declared type
-(`ImportTypeMismatch` otherwise); host imports must fit `max_results` in
-params and results.
+spaces; allocate `funcrefs` (`Funcref.Obj{ instance = core, func_index = i,
+ops = &core_ops }` for every function index); initialize defined globals with
+`Global.initSlot(valtype, mutability, core, slot)` (raw slot so owned handles
+from `ref.func` and imported funcref globals survive, and foreign handles are
+retained); allocate defined memory at initial pages (zeroed) and defined
+tables at initial size (zero handles) with `table.owner = core`; apply active
+element then data segments (out-of-bounds -> `TableOutOfBounds`/
+`MemoryOutOfBounds` with `Diagnostics`); mark active segments dropped; allocate
+`values`/`frames` stack buffers; run `start` if present. Limits: initial
+pages/elements above the cap -> `MemoryLimitExceeded`/`TableLimitExceeded`.
+Imported memory or table whose current size exceeds the instance cap is the
+same error. Imported tables keep their existing `owner`; host-created tables
+and globals have `owner = null`. A wasm function import is checked at link
+time: its provider `Core` must be non-null and its `func_types[func_index]`
+must equal the importer's declared type (`ImportTypeMismatch` otherwise); host
+imports must fit `max_results` in params and results.
 
-Spawn failure and retention: allocations made before spawn succeeds are tracked
-in `SpawnState`. Normal failure frees them in `cleanupSpawnFailure` (execution
-stacks, owned memory/tables/globals, `Core`, `funcrefs`, index-space arrays).
-If `Core.escaped` is set because a `ref.func`/element-segment owned handle
-already landed in an imported shared table, `retainFailedInstance` recompiles
-the module into an owned copy, builds a `Zombie`, and attaches it to each
-distinct imported table holding a handle to the core via `Table.retain`;
-`Zombie.refs` counts attachments and the last table `deinit` destroys the
-zombie, its module, and its resources. This keeps shared-table handles valid
-after a failed spawn. `Table.retain` stores `Retained{ context, destroy }` and
-runs `destroy` on table deinit.
+Spawn failure and Core release: allocations made before spawn succeeds are
+tracked in `SpawnState`. Early failures (before `core_ready`, i.e. before
+resource fields are published to the Core) free owned tables/globals/memory,
+arrays, `Core` directly in `cleanupSpawnFailure`; no handle can have escaped
+yet. Once `core_ready` is set (before segments and `start`, so handles can
+land in shared tables/globals), cleanup frees the execution stack buffers and
+releases the spawn Instance's Core reference through the same path as
+`Instance.deinit`: if `core.refs > 1`, first call `ensureOwnedModule` so the
+surviving Core owns its module; on OOM the spawn reference is kept (leaking
+safely rather than leaving dangling handles), otherwise `releaseRef` drops the
+reference and any table/global that retained the Core keeps it alive until
+its last release destroys it. There is no Zombie object, retained-table scan,
+or `Table.retain` hook.
+
+`Instance.deinit` frees the value and frame stacks, then releases its Core
+reference the same way: if `core.refs > 1`, it first calls `ensureOwnedModule`;
+if that OOMs it leaves the reference held (leaks safely, never UAF) and
+returns, otherwise it calls `core.releaseRef()` and the last reference
+destroys the Core and its resources.
 
 Call convention (shared stack): `Instance.callFunc` validates args against the
-declared `FuncType` in `validated.func_types`, encodes them into slots via `valueToSlot`
-(funcref -> owned handle), and pushes them at `values[0..argc)` (asserts the
-stack is empty at entry). A wasm callee is entered via
+declared `FuncType` in `validated.func_types`, encodes them into slots via
+`valueToSlot` (funcref -> owned handle), and pushes them at `values[0..argc)`
+(asserts the stack is empty at entry). A wasm callee is entered via
 `pushResolvedWasmFrame`: `base = sp - param_count`, traps
-`CallDepthExhausted` if `fp == frames.len`, traps `OperandStackExhausted` if
-`base + local_count + max_stack > values.len`, zero-fills
-`[sp, base+local_count)`, sets `sp = base + local_count`, pushes
-`Frame{ inst = owner, vfn, func, pc = 0, base, local_count }`. Host callees run via
-`invokeTopLevelHost` / `invokeHostIn` (below). Return copies the top
-`result_count` slots down to `frame.base`, pops the frame, sets `sp = base +
-result_count`; at `fp == 0` the root collects `values[0..result_count]` into
-`Results` via `slotToValue`. After any call or trap `abort()` resets `fp` and
-`sp` to zero. Branch execution uses `Target`: copy the top `arity` slots to
-`base + local_count + height`, set `sp`, set `pc`. `else` jumps to its target
-past `end`. `call` uses `owner.resolveFunc` and `enterCallResolved`; a `.host`
-resolved entry runs immediately and writes results back at the argument base.
+`CallDepthExhausted` if `fp >= frames.len` or `fp >= owner.limits.max_call_depth`,
+traps `OperandStackExhausted` if
+`base + local_count + max_stack > values.len` or
+`> owner.limits.max_values`, zero-fills `[sp, base+local_count)`, sets
+`sp = base + local_count`, pushes
+`Frame{ inst = owner, vfn, func, pc = 0, base, local_count }`. The root's
+stacks are sized by the root's `Limits.max_values`/`max_call_depth`, while a
+cross-instance callee's own `Limits` are enforced on top of that capacity.
+Host callees run via `invokeTopLevelHost` / `invokeHostIn` (below). Return
+copies the top `result_count` slots down to `frame.base`, pops the frame, sets
+`sp = base + result_count`; at `fp == 0` the root collects
+`values[0..result_count]` into `Results` via `slotToValue`. After any call or
+trap `abort()` resets `fp` and `sp` to zero. Branch execution uses `Target`:
+copy the top `arity` slots to `base + local_count + height`, set `sp`, set
+`pc`. `else` jumps to its target past `end`. `call` uses `owner.resolveFunc`
+and `enterCallResolved`; a `.host` resolved entry runs immediately and writes
+results back at the argument base.
 
 `call_indirect` (in the interpreter) reads the table index, pops the i32
 element, traps `UndefinedElement` if out of bounds, `UninitializedElement` for
@@ -439,7 +503,9 @@ index in the caller's core. It resolves through `resolveFunc`, checks
 `actual.eql(caller.module.raw.types[type_index])` and traps
 `IndirectCallTypeMismatch` on mismatch, then `enterCallResolved` runs the
 function (a wasm frame is owned by the table entry's instance, not the
-caller). This is what lets a table be shared between instances.
+caller). This is what lets a table be shared between instances. The caller's
+table read is a raw `Table.get`, so the entry's handle was already retained
+by the table itself.
 
 Slot encoding: `u64` untyped, types statically known from validation. i32/f32
 live in the low 32 bits zero-extended; i64/f64 full width; funcref slots hold
@@ -447,10 +513,21 @@ live in the low 32 bits zero-extended; i64/f64 full width; funcref slots hold
 Conversion to/from `Value` happens only at host/export boundaries using the
 declared `FuncType`.
 
-Fuel: `Instance.run` checks `inst.fuel_remaining == 0` before every instruction
-of every frame (including frames owned by other instances) and traps
-`FuelExhausted` with the current frame's function and instruction offset; it
-otherwise decrements `fuel_remaining` by 1 before dispatch. Every instruction
+Runtime growth caps: memory and table growth enforce the imported or defined
+object's own cap together with the executing core's limits.
+`memory.grow` computes `min(memory.max_pages, owner.limits.max_pages,
+max_memory_pages)` before calling `Memory.grow`; `table.grow` computes
+`min(table.max_elements, owner.limits.max_table_elements)` before calling
+`Table.grow`, then fills the new entries with the init operand (retaining
+handles through `Table.fill`). A cap check happens before any allocation;
+growth returns -1 (i32) at the cap or on allocation failure.
+
+Fuel: `interpreter.run` checks `frame.inst.fuel_remaining == 0` before every
+instruction and traps `FuelExhausted` with the current frame's function and
+instruction offset; it otherwise decrements `frame.inst.fuel_remaining` by 1
+before dispatch. Each frame spends its own owning Core's fuel, so a call into
+another instance charges that instance's fuel on its own instructions and
+leaves the caller's fuel for the caller's instructions. Every instruction
 costs 1, including control markers; a host call costs 1 (the `call`), not host
 work. Deterministic and observable through `Instance.fuel()`. The per-block
 `cost` fallback in `ValidatedFn` is not implemented because the synthetic
@@ -458,26 +535,32 @@ measurement in `bench/fuel.zig` (method in `bench/README.md`, numbers in
 [results/bench-20261226.md](results/bench-20261226.md)) stayed far below the
 10% threshold (median paired overhead around zero; the worst recorded run-level
 outlier was 5.86% on a noisy machine, and 10 of 12 recorded body medians were
-within 0.6% of zero). Re-measure the real interpreter on the same fixtures
+within 0.6% of zero). The later ReleaseFast interpreter measurements in
+[results/perf-20261226.md](results/perf-20261226.md) (300-347 MIPS,
+2.88-3.33 ns/instr after caching `vfn` and passing `*const Instr`) do not
+change that decision; re-measure the real interpreter on the same fixtures
 before adding per-block costs if a median ever clears 10%.
 
 NaN and float semantics: all NaN-producing arithmetic, `sqrt`, `min`, `max`,
 `nearest`, `ceil`, `floor`, `trunc`, `promote`, `demote` return canonical NaN
 (f32 `0x7FC00000`, f64 `0x7FF8000000000000`). `abs`, `neg`, `copysign` operate
 on raw bits and preserve payload; consts, loads, stores, locals, globals, and
-`select` preserve bits. `min`/`max` implement spec NaN and -0/+0 rules explicitly (not Zig
-`@min`/`@max`); `nearest` is ties-to-even (not `@round`); comparisons follow
-IEEE (`ne` true on NaN). Trapping truncations trap `InvalidConversionToInteger`
-on NaN or out-of-range; saturating variants saturate. Integer div/rem precheck
-zero (`IntegerDivideByZero`) and `INT_MIN / -1` (`IntegerOverflow`); shifts mask
-the count mod 32/64; arithmetic wraps. Numeric ops live in `numeric.zig` as
-pure functions on bits so they are tested without the interpreter.
+`select` preserve bits. `min`/`max` implement spec NaN and -0/+0 rules
+explicitly (not Zig `@min`/`@max`); `nearest` is ties-to-even (not `@round`);
+comparisons follow IEEE (`ne` true on NaN). Trapping truncations trap
+`InvalidConversionToInteger` on NaN or out-of-range; saturating variants
+saturate. Integer div/rem precheck zero (`IntegerDivideByZero`) and
+`INT_MIN / -1` (`IntegerOverflow`); shifts mask the count mod 32/64;
+arithmetic wraps. Numeric ops live in `numeric.zig` as pure functions on bits
+so they are tested without the interpreter.
 
 A host trap records `TrapInfo{ function = current frame func, offset = call
-instr offset }` and propagates. A host `requestExit` sets the root's
+instr offset }` and propagates. A host result-count mismatch (below) is
+`HostTrap` with the same trap info. A host `requestExit` sets the root's
 `exit_code`; the interpreter stops at the next loop check (unwinding all frames
 is done by `Instance.abort()` after `run`), and `Instance.callFunc` returns
-`error.Exit`.
+`error.Exit`. A trap in the start function during spawn propagates its
+`trap_info.function` and `trap_info.offset` into `Diagnostics`.
 
 ## Memory, Table, Global
 
@@ -490,22 +573,23 @@ Memory = struct { bytes: []u8, pages: u32, max_pages: u32, gpa: Allocator,
     pub fn write(self: *Memory, offset: u32, data: []const u8) error{MemoryOutOfBounds}!void;
     pub fn grow(self: *Memory, delta: u32) i32; // returns old pages or -1
 };
-Table = struct { entries: []u64, max_elements: u32, retained: std.ArrayList(Retained), gpa: Allocator,
+Table = struct { entries: []u64, max_elements: u32, owner: ?*anyopaque = null, gpa: Allocator,
     pub fn init(gpa, initial_size, max_elements) error{OutOfMemory}!Table;
-    pub fn deinit(self: *Table) void;
-    pub fn retain(self: *Table, context: *anyopaque, destroy: *const fn (*anyopaque) void) error{OutOfMemory}!void;
+    pub fn deinit(self: *Table) void; // releases tracked handles
     pub fn size(self: *const Table) u32;
     pub fn get(self: *const Table, i: u32) error{TableOutOfBounds}!u64;
     pub fn set(self: *Table, i: u32, val: u64) error{TableOutOfBounds}!void;
     pub fn grow(self: *Table, delta: u32) i32;
     pub fn fill(self: *Table, start: u32, val: u64, count: u32) error{TableOutOfBounds}!void;
     pub fn copy(self: *Table, dst: u32, src: u32, count: u32) error{TableOutOfBounds}!void;
-    // Retained = struct { context: *anyopaque, destroy: *const fn (*anyopaque) void }
+    pub fn copyFrom(dest: *Table, src: *const Table, dst: u32, src_off: u32, count: u32) error{TableOutOfBounds}!void;
 };
-Global = struct { valtype: Valtype, mutability: Mutability, slot: u64,
+Global = struct { valtype: Valtype, mutability: Mutability, slot: u64, owner: ?*anyopaque = null,
     pub fn init(valtype: Valtype, mutability: Mutability, value: Value) Global;
+    pub fn initSlot(valtype: Valtype, mutability: Mutability, owner: ?*anyopaque, slot: u64) Global;
+    pub fn deinit(self: *Global) void; // releases a tracked handle
     pub fn getSlot(self: *const Global) u64;
-    pub fn setSlot(self: *Global, slot: u64) void;
+    pub fn setSlot(self: *Global, slot: u64) void; // retain new before release old
     pub fn getValue(self: *const Global) Value;
     pub fn setValue(self: *Global, value: Value) error{TypeMismatch, ImmutableGlobal}!void;
     // encodeValue/decodeValue helpers
@@ -517,29 +601,50 @@ checked against `max_pages`, realloc via `gpa`, zero new pages; allocation
 failure returns -1 and leaves memory intact. Bounds checks use `u64` math
 before slicing. Slices returned by `read`/`write` are invalidated by a later
 `grow` (documented). `read`/`write` return the same `MemoryOutOfBounds` name as
-the trap.
+the trap. The interpreter additionally caps `memory.grow` by the owning
+instance's `Limits.max_pages` and the 2.0 maximum (see runtime growth caps).
 
 `Table.entries` are `[]u64` `Funcref` handles: zero is null, non-zero entries
 are owned or relative handles (a shared table normally holds owned handles, so
-any instance can `call_indirect` through it). `get`/`set`/`fill`/`grow`/`copy`
-take and return opaque handles and never interpret them; `copy` checks both
-ranges before mutating and behaves like `memmove` on overlap. `grow` returns the
-old element count or -1 at the cap/allocation failure, zeroing new entries.
-`retained` holds owners (zombie instances) destroyed in `deinit`. A table may
-be shared between instances through imports; its entries carry the owning core
-inside owned handles.
+any instance can `call_indirect` through it). `owner` is the creating `Core`
+for instance-defined tables, is preserved when a table is imported, and is
+null for host-created tables. `tracks(handle)` is true when `handle` is an
+owned handle (relative/null handles never track) whose owning Core differs
+from `self.owner`, or whenever `owner` is null; only tracked handles are
+retained/released, so a table never retains its own Core (no cycle). Every
+mutation keeps the reference count exact:
 
-`Global` stores one raw `u64` slot. The interpreter uses `getSlot`/`setSlot`
-without decoding, which preserves owned funcref handles across
-`global.get`/`global.set` and lets an element segment copy a global's handle
-via `Core.elemSlot`. The host boundary uses `getValue`/`setValue` (and
-`Value.encode`/`Valtype.decode`): funcref values convert to/from relative
-handles, so a funcref set by the host is resolved against whichever instance
-reads it. `setValue` rejects `ImmutableGlobal` and `TypeMismatch`. `init`
-asserts the initial value's valtype matches. `memory.init`/`table.init` respect
-dropped flags; `data.drop`/`elem.drop` set them; passive segment bytes come
-from `Module` raw data, element entries from `ValidatedModule`/
-`Core.elemSlot`.
+- `set`: retain the new tracked handle first, store it, then release the old
+  tracked handle (re-storing the same handle balances to zero net).
+- `fill`: retain every new occurrence before releasing any old occurrence, so
+  filling a range with a handle already in it cannot drop the last reference.
+- `copy`/`copyFrom`: check both ranges first, retain every source handle
+  (through the destination's tracking rule) before releasing any destination
+  handle; `copyFrom` is used for cross-table `table.copy`, and overlapping or
+  identical ranges are safe.
+- `grow`: extends `entries` with nulls (no references); `deinit` releases every
+  tracked handle still stored.
+- `get` returns the raw handle without touching references; the caller (e.g.
+  `table.get`, `call_indirect`) reads within a live table.
+
+`Global` stores one raw `u64` slot and has the same `owner`/tracking rules:
+`init(valtype, mutability, value)` creates a host global (`owner = null`)
+encoding `value`; `initSlot(valtype, mutability, owner, slot)` creates a global
+with a known owner and raw slot, retaining a foreign owned handle in that slot
+(defined globals use this with their Core as owner). `setSlot` retains the new
+tracked handle before releasing the old one, so storing the same handle is
+safe; `deinit` releases a still-stored tracked handle and invalidates the
+global (host globals must call it; Core.destroy calls it for defined globals).
+The interpreter uses `getSlot`/`setSlot` without decoding, which preserves
+owned funcref handles across `global.get`/`global.set` and lets an element
+segment copy a global's handle via `Core.elemSlot`. The host boundary uses
+`getValue`/`setValue`: funcref values encode/decode as relative handles (never
+owned ones), so a funcref set by the host is resolved against whichever
+instance reads it and needs no reference. `setValue` rejects `ImmutableGlobal`
+and `TypeMismatch`; `init` asserts the initial value's valtype matches.
+`memory.init`/`table.init` respect dropped flags; `data.drop`/`elem.drop` set
+them; passive segment bytes come from `Module` raw data, element entries from
+`ValidatedModule`/`Core.elemSlot`.
 
 ## Host calls and imports
 
@@ -557,8 +662,9 @@ Call = struct {
     result_len: u8, mem: ?*Memory, ctx: ?*anyopaque, exit_slot: ?*?u32,
     pub fn init(func_type: *const FuncType, args_slice: []const Value,
         mem: ?*Memory, ctx: ?*anyopaque, exit_slot: ?*?u32) Call;
-    // arg/args/paramCount/paramType/resultCount/resultType/results
-    pub fn setResult(self: *Call, i: u32, value: Value) void; // asserts tag == resultType
+    // arg/args/paramCount/paramType/resultCount/resultType
+    pub fn setResult(self: *Call, i: u32, value: Value) void; // asserts tag == resultType; raises result_len
+    pub fn results(self: *const Call) []const Value; // result_values[0..result_len]
     pub fn memory(self: *const Call) ?*Memory;
     pub fn context(self: *const Call, comptime T: type) *T;
     pub fn requestExit(self: *Call, code: u32) void;
@@ -578,12 +684,19 @@ argument `Value`s, the owner's memory, the host context, and the root's
 interpreter's host stack. A host func may call another `Instance` (cross-instance
 linking); it must not re-enter the same instance (documented; no enforcement in
 v1). `Call.memory()` is the provider's memory (null when the instance has no
-memory); WASI handles that by returning `errno.FAULT`. `setResult` grows
-`result_len` to cover written slots; after the host returns, results are
-re-encoded with `owner.valueToSlot` into the caller's stack at `base`. A wasm
-function import does not call `Instance.callFunc` at all: the interpreter pushes
-a frame owned by the provider `Core` on the shared stack (see `call` and
-`call_indirect` above).
+memory); WASI handles that by returning `errno.FAULT`. `Call.init` seeds the
+result buffer with type-correct zero/null defaults so a host setting a later
+slot without an earlier one never exposes an undefined `Value` tag; the
+visible result count is `result_len` (starts 0), and `setResult` raises it to
+cover the highest written slot. `results()` returns `result_values[0..result_len]`.
+After the host returns, the caller checks `results().len ==
+ftype.results.len`; a short or over-long result list traps `HostTrap` instead
+of reading uninitialized slots. Then results are re-encoded with
+`owner.valueToSlot` into the caller's stack at `base` (a `valueToSlot` failure
+is also `HostTrap`). The same check applies to top-level host export calls. A
+wasm function import does not call `Instance.callFunc` at all: the interpreter
+pushes a frame owned by the provider `Core` on the shared stack (see `call`
+and `call_indirect` above).
 
 ## WASI preview1 (`wasm-wasi`)
 
@@ -603,6 +716,7 @@ Capabilities.setArgs(self: *Capabilities, argv: []const []const u8) !void;
 Capabilities.setEnv(self: *Capabilities, env: []const []const u8) !void; // "K=V"
 Capabilities.setRandomSeed(self: *Capabilities, seed: u64) void;
 Capabilities.setClock(self: *Capabilities, ns: i64) void;
+Capabilities.max_fds: usize = 4096; // descriptor-table and preopen cap
 Access = struct { read: bool = false, write: bool = false };
 Preview1.init(caps: *Capabilities) Preview1;
 Preview1.imports(self: *Preview1) wasm.Imports; // all 45 wasi_snapshot_preview1 names
@@ -616,10 +730,19 @@ need host I/O (`fd_*`, `path_*`, stdio, `poll_oneoff` sleeping) require
 random work without Io). `initIo` uses `Io` for files/stdio/clock/random;
 `init(gpa)` without IO uses the seeded PRNG and fixed/stepped clock for
 determinism. `addPreopen` copies the path; preopens map to fds starting at 3
-after stdio 0/1/2, and path resolution rejects absolute paths and `..`
-components. Unsupported sockets/scheduling return `ENOTSUP`/`SUCCESS`;
-`poll_oneoff` implements clock subscriptions only (via `io.sleep` when bound,
-else `NOSYS`). Guest memory access goes through `call.memory()`; an
+after stdio 0/1/2. The descriptor table is capped at `max_fds` (4096): `addPreopen`
+and `allocFd` return `ProcessFdQuotaExceeded` (MFILE) past it, and
+`renumberFd` rejects targets at/above the cap or overflowing `u32` with `BadFd`.
+Guest path bytes are validated (non-empty, relative, no `..` components, no
+embedded NUL) and resolved confined to the preopen root: intermediate
+components are opened without following symlinks (`SymLinkLoop` on a symlink),
+and a followed leaf symlink is expanded manually with its target required to
+stay relative and inside the preopen (depth-capped at 40). Unsupported
+sockets return `OPNOTSUPP`. `poll_oneoff` blocks until the earliest due clock
+subscription via `io.sleep` (requires `bindIo`; else `NOSYS`); non-clock
+subscriptions are reported immediately as `ENOTSUP` without sleeping, and only
+already-due clocks are emitted. Guest memory access goes through
+`call.memory()`; an
 out-of-bounds guest pointer traps `MemoryOutOfBounds` (core rule), while
 syscall errors are returned as WASI `errno` written to guest memory.
 `proc_exit` calls `call.requestExit(code)` and returns; the interpreter sees
@@ -634,15 +757,21 @@ embedder reads `exitCode()`.
   `runner.zig` (script execution, `spectest` and registered-module linking,
   value/trap matching, `wasm-tools` assembly, failure sink, skip parsing and
   auto-skip predicates), `script.zig` (typed WAST command parser over
-  `sexpr.zig`, standalone with no `wasm` import), and `sexpr.zig` (S-expression
-  parser: atoms, strings, line/block comments, byte spans, post-order nodes).
-  It imports only `wasm` (no `wasm-wasi`, no `std.Io` in the library).
+  `sexpr.zig`, standalone with no `wasm` import; `cleanFloatToken` validates
+  underscore placement in one left-to-right pass with a single exponent-state
+  flip, so long numeric tokens scan linearly), and `sexpr.zig` (S-expression
+  parser: atoms, strings, line/block comments, byte spans, post-order nodes;
+  lists nest at most `max_depth = 1024` levels and deeper input fails with
+  `error.NestingTooDeep` instead of overflowing the stack). It imports only
+  `wasm` (no `wasm-wasi`, no `std.Io` in the library).
 - The runner reads `.wast` files or directories, defaults to `test/testsuite/`
   when given no path, reads the skip list `docs/slop/wast-skip.txt` (one
   `path<TAB>reason` line for a whole file or `path:line<TAB>reason` for one
   top-level case, relative to `test/testsuite/`), and exits nonzero on any
   failure, printing per-file and total pass/fail/skip counts. `main.zig` also
-  accepts `--filter=SUBSTR` and `--verbose`.
+  accepts `--filter=SUBSTR` and `--verbose`, and ignores one leading `--`
+  argument so `just wast -- test/...` / `zig build wast -- -- test/...` style
+  invocations still parse paths.
 - Text modules are assembled to binary by invoking `wasm-tools parse` through
   `std.process.run` (executable from `WASM_TOOLS` or `wasm-tools` on PATH;
   temp files under `TMPDIR` or `.zig-cache`, cleaned up on exit). wasm-tools
@@ -670,9 +799,8 @@ embedder reads `exitCode()`.
 - Observed full run (2026-12-26, `wasm-tools` 1.264.0 from the dev shell):
   25411 passed, 0 failed, 2913 skipped across 297 files; 83 in-scope files
   plus 214 file-skipped files; 0 failed files. `just wast
-  test/testsuite/i32.wast` (or `zig build wast -- test/testsuite/i32.wast`)
-  runs selected files; just passes the recipe arguments through without a `--`
-  separator.
+  test/testsuite/i32.wast`, `just wast -- test/testsuite/i32.wast`, and
+  `zig build wast -- test/testsuite/i32.wast` all run the selected file.
 - Zig acceptance: `test/acceptance/` holds two `wasm32-wasi` sources (hello
   world; args + env + preopen file + stdout) and one freestanding module with
   exported functions and zero imports, plus `run_wasm.zig` (host runner with
@@ -687,7 +815,11 @@ embedder reads `exitCode()`.
   leak-checked under `std.testing.allocator`, with same-input determinism
   checks and `--iterations N`, `--seed N`, `--verbose`, `--no-leaks`); benchmark
   in `bench/` (`bench/main.zig` fixtures, compile/spawn cost, `--iterations`,
-  `--trials`, `--filter`; `bench/fuel.zig` synthetic fuel overhead).
+  `--trials`, `--filter`; `bench/fuel.zig` synthetic fuel overhead). Recorded
+  runs: [results/bench-20261226.md](results/bench-20261226.md) (Debug vs
+  ReleaseFast module and fuel overhead) and
+  [results/perf-20261226.md](results/perf-20261226.md) (H1/H2 kept: 300-347
+  MIPS, 2.88-3.33 ns/instr on the five fixtures).
 
 ## Build and dev steps (`build.zig`, `justfile`)
 
@@ -699,7 +831,7 @@ dependencies stay out of a consumer's fetch graph.
 - `test`: unit tests for both modules (`b.addTest` on the exported modules with
   passthrough args) plus a bounded fuzz smoke run of the fuzz executable with
   `--iterations 300`; `test_step` depends on all three. `zig build test
-  --summary all` reports 192 unit tests (154 + 38) and the fuzz summary.
+  --summary all` reports 211 unit tests (165 + 46) and the fuzz summary.
 - `wast`: builds `test/wast/main.zig` against the shared `wasm` module, runs it
   with cwd at the repo root and passthrough args (`zig build wast -- <paths>`,
   `just wast <paths>`).
@@ -742,14 +874,17 @@ The variadic recipes pass arguments through `-- {{ ARGS }}`.
   `funcrefs` slice is O(1) to encode and keeps the table entry at one `u64`.
   Host-facing values stay `u32` indices; the boundary re-encodes through
   relative handles so a host cannot forge a pointer.
-- Retained zombies for failed instantiations: a failed spawn that already
-  placed owned handles into an imported table cannot simply free its `Core`
-  without leaving dangling pointers in a table the embedder still owns.
-  Attaching the instance to the table defers teardown to the table's lifetime.
-  The alternative -- always retaining every spawned instance until its tables
-  die -- would leak on the success path or force every table to scan for dead
-  owners; the `escaped` flag plus one scan of imported tables only on failure
-  keeps the common path free.
+- Reference-counted `Core` for shared handles and failed instantiations: a
+  failed spawn or deinited instance may still have owned handles in a table or
+  global the embedder keeps. Every table/global that stores a foreign owned
+  handle retains its Core, and the last release destroys the Core; self-owned
+  handles skip the retain so a Core's own tables/globals cannot form a cycle.
+  Failed spawns and `Instance.deinit` share the same release path: if external
+  references remain, the Core first compiles an owned module copy so it can
+  outlive the caller's `Module`, and an OOM on that copy keeps the reference
+  (leaks safely) rather than freeing a Core whose handles are still reachable.
+  This replaces the earlier zombie/retained-table scan design and keeps the
+  common spawn path free of table scans.
 - `std.Io` convenience in v1: files, stdio, clock, and random all need host
   I/O; keeping pure `Capabilities` separate preserves deterministic tests and
   embedder control while `initIo`/`bindIo` gives the one-line path.
@@ -775,7 +910,7 @@ against this contract before those landed. Changes to this contract go through
 | embedding API | `src/root.zig`, `src/Trap.zig`, `src/Value.zig`, `src/Import.zig`, `src/Call.zig`, `src/Module.zig`, `src/Name.zig`, `test/fuzz/`, `build.zig` |
 | WASI host     | `src/wasi/root.zig`, `src/wasi/abi.zig`, `src/wasi/Capabilities.zig`, `src/wasi/Fd.zig`, `src/wasi/Preview1.zig`, `test/acceptance/`           |
 | WAST runner   | `test/wast/{main,runner,script,sexpr}.zig`, `docs/slop/wast-skip.txt`, `docs/slop/wast-scope.md`, `justfile`, `test/testsuite/`                |
-| benchmarks    | `bench/main.zig`, `bench/fuel.zig`, `bench/fixtures/`, `bench/README.md`, `docs/slop/results/bench-20261226.md`                                |
+| benchmarks    | `bench/main.zig`, `bench/fuel.zig`, `bench/fixtures/`, `bench/README.md`, `docs/slop/results/{bench,perf}-20261226.md`                         |
 
 `build.zig` owns all dev steps (`test`, `wast`, `acceptance`, `bench`, `fuzz`)
 as described above. `zig build test` must not depend on `test/testsuite/` being

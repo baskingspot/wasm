@@ -37,8 +37,10 @@ fuel-overhead measurement into `R` batches of about `50 / R` paired samples per
 body. `--filter=S` keeps only fixtures whose name contains `S` and skips the
 compile/spawn and fuel-overhead sections, so a filtered run is quick.
 
-`just bench` forwards arguments, so `just bench -- --filter=memory` is the same
-as `zig build bench -- --filter=memory`.
+`just bench` forwards its variadic arguments after a literal `--`, so
+`just bench -- --filter=memory` runs `zig build bench -- -- --filter=memory`.
+`bench` skips one leading `--` for that reason, and both
+`just bench -- --filter=memory` and `zig build bench -- --filter=memory` work.
 
 `build.zig` gives the bench step its own ReleaseFast `wasm` module and a
 ReleaseFast bench executable, so `-Doptimize` does not change what is measured:

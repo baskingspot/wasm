@@ -1803,6 +1803,8 @@ pub fn main(init: std.process.Init) !u8 {
     var check_leaks = true;
 
     var arg_index: usize = 1;
+    // `just fuzz -- --iterations 5` forwards a literal `--` before the flags.
+    if (arg_index < args.len and std.mem.eql(u8, args[arg_index], "--")) arg_index += 1;
     while (arg_index < args.len) : (arg_index += 1) {
         const arg: []const u8 = args[arg_index];
         if (std.mem.eql(u8, arg, "--iterations")) {
