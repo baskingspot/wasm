@@ -14,9 +14,17 @@ const testing = std.testing;
 
 pub const Handle = u64;
 
+/// Retain/release hooks supplied by the owning instance so tables and globals
+/// can keep a Core alive without importing Instance.
+pub const Ops = struct {
+    retain: *const fn (context: *anyopaque) void,
+    release: *const fn (context: *anyopaque) void,
+};
+
 pub const Obj = struct {
     instance: *anyopaque,
     func_index: u32,
+    ops: *const Ops,
 };
 
 /// Encodes an owned handle for `obj`. `obj` must be at least 2-byte aligned.
@@ -54,6 +62,44 @@ pub fn isNull(handle: Handle) bool {
     return handle == 0;
 }
 
+/// Returns the owning instance context for an owned handle, or null for the
+/// null funcref and relative handles.
+pub fn owner(handle: Handle) ?*anyopaque {
+    const object = obj(handle) orelse return null;
+    return object.instance;
+}
+
+/// Retains the owning instance of an owned handle. Null and relative handles
+/// are no-ops.
+pub fn retain(handle: Handle) void {
+    const object = obj(handle) orelse return;
+    object.ops.retain(object.instance);
+}
+
+/// Releases the owning instance of an owned handle. Null and relative handles
+/// are no-ops.
+pub fn release(handle: Handle) void {
+    const object = obj(handle) orelse return;
+    object.ops.release(object.instance);
+}
+
+const TestProbe = struct {
+    retains: u32 = 0,
+    releases: u32 = 0,
+};
+
+fn probeRetain(context: *anyopaque) void {
+    const probe: *TestProbe = @ptrCast(@alignCast(context));
+    probe.retains += 1;
+}
+
+fn probeRelease(context: *anyopaque) void {
+    const probe: *TestProbe = @ptrCast(@alignCast(context));
+    probe.releases += 1;
+}
+
+const test_ops: Ops = .{ .retain = &probeRetain, .release = &probeRelease };
+
 test "null handle" {
     try testing.expect(isNull(0));
     try testing.expectEqual(@as(?*Obj, null), obj(0));
@@ -63,10 +109,10 @@ test "null handle" {
 }
 
 test "owned handles point at objects" {
-    var instance_slot: u32 = 99;
+    var probe: TestProbe = .{};
     var objects = [_]Obj{
-        .{ .instance = &instance_slot, .func_index = 0 },
-        .{ .instance = &instance_slot, .func_index = 5 },
+        .{ .instance = &probe, .func_index = 0, .ops = &test_ops },
+        .{ .instance = &probe, .func_index = 5, .ops = &test_ops },
     };
     const first = owned(&objects[0]);
     const second = owned(&objects[1]);
@@ -78,7 +124,19 @@ test "owned handles point at objects" {
     try testing.expectEqual(obj(second).?, &objects[1]);
     try testing.expectEqual(@as(?u32, 0), index(first));
     try testing.expectEqual(@as(?u32, 5), index(second));
-    try testing.expectEqual(obj(first).?.instance, @as(*anyopaque, &instance_slot));
+    try testing.expectEqual(obj(first).?.instance, @as(*anyopaque, &probe));
+    try testing.expectEqual(@as(?*anyopaque, &probe), owner(first));
+    try testing.expectEqual(@as(?*anyopaque, null), owner(0));
+    try testing.expectEqual(@as(?*anyopaque, null), owner(relative(4)));
+
+    retain(first);
+    retain(second);
+    retain(0);
+    retain(relative(4));
+    release(first);
+    release(0);
+    try testing.expectEqual(@as(u32, 2), probe.retains);
+    try testing.expectEqual(@as(u32, 1), probe.releases);
 }
 
 test "relative handles encode index with low bit set" {
@@ -98,7 +156,7 @@ test "relative handles encode index with low bit set" {
 
 test "owned and relative handles are disjoint" {
     var objects = [_]Obj{
-        .{ .instance = undefined, .func_index = 3 },
+        .{ .instance = undefined, .func_index = 3, .ops = &test_ops },
     };
     const pointer_handle = owned(&objects[0]);
     try testing.expect(obj(pointer_handle) != null);

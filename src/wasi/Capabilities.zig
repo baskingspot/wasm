@@ -30,6 +30,10 @@ const default_random_seed: u64 = 0;
 const default_clock_ns: i64 = 0;
 const default_resolution_ns: u64 = 1;
 
+/// Upper bound on descriptor numbers so guest-controlled fds can never force an
+/// unbounded table allocation or overflow fd arithmetic.
+pub const max_fds: usize = 4096;
+
 gpa: Allocator,
 io: ?Io,
 args: std.ArrayList([]u8),
@@ -87,6 +91,9 @@ pub fn bindIo(self: *Capabilities, io: Io) void {
 }
 
 pub fn addPreopen(self: *Capabilities, path: []const u8, access: Access) !void {
+    if (self.fds.items.len >= max_fds or self.preopens.items.len >= max_fds) {
+        return error.ProcessFdQuotaExceeded;
+    }
     const owned = try self.gpa.dupe(u8, path);
     errdefer self.gpa.free(owned);
     const index: u32 = @intCast(self.preopens.items.len);
@@ -156,6 +163,7 @@ pub fn fdAt(self: *Capabilities, index: u32) ?*Fd {
 }
 
 /// Installs `entry` in the lowest closed slot, or appends; returns its fd.
+/// Rejects allocation past `max_fds` with `ProcessFdQuotaExceeded` (MFILE).
 pub fn allocFd(self: *Capabilities, entry: Fd) !u32 {
     for (self.fds.items, 0..) |slot, index| {
         if (slot == null) {
@@ -163,6 +171,7 @@ pub fn allocFd(self: *Capabilities, entry: Fd) !u32 {
             return @intCast(index);
         }
     }
+    if (self.fds.items.len >= max_fds) return error.ProcessFdQuotaExceeded;
     try self.fds.append(self.gpa, entry);
     return @intCast(self.fds.items.len - 1);
 }
@@ -179,13 +188,17 @@ pub fn closeFd(self: *Capabilities, index: u32) bool {
 pub fn renumberFd(self: *Capabilities, from: u32, to: u32) !void {
     if (self.fdAt(from) == null) return error.BadFd;
     if (from == to) return;
-    if (to >= self.fds.items.len) {
+    const target: usize = std.math.cast(usize, to) orelse return error.BadFd;
+    if (target >= max_fds) return error.BadFd;
+    if (target >= self.fds.items.len) {
         const old_len = self.fds.items.len;
-        try self.fds.resize(self.gpa, to + 1);
+        const new_len = std.math.add(usize, target, 1) catch return error.BadFd;
+        if (new_len > max_fds) return error.BadFd;
+        try self.fds.resize(self.gpa, new_len);
         for (self.fds.items[old_len..]) |*slot| slot.* = null;
     }
     _ = self.closeFd(to);
-    self.fds.items[to] = self.fds.items[from];
+    self.fds.items[target] = self.fds.items[from];
     self.fds.items[from] = null;
 }
 
@@ -375,4 +388,46 @@ test "fd allocation reuses closed slots and renumber moves entries" {
     try testing.expectError(error.BadFd, caps.renumberFd(0, 1));
     try caps.renumberFd(7, 7);
     try testing.expect(caps.fdAt(7) != null);
+}
+
+test "renumberFd rejects out-of-range and overflow targets" {
+    var caps: Capabilities = try .init(testing.allocator);
+    defer caps.deinit();
+    try caps.addPreopen("/a", .{ .read = true });
+
+    try testing.expectError(error.BadFd, caps.renumberFd(0, 0xFFFF_FFFF));
+    try testing.expectError(error.BadFd, caps.renumberFd(0, std.math.maxInt(u32)));
+    try testing.expectError(error.BadFd, caps.renumberFd(0, @intCast(max_fds)));
+    try testing.expectError(error.BadFd, caps.renumberFd(0xFFFF_FFFF, 1));
+    try testing.expectError(error.BadFd, caps.renumberFd(@intCast(max_fds), 1));
+    try testing.expect(caps.fdAt(0) != null);
+    try testing.expect(caps.fdAt(3) != null);
+
+    const highest: u32 = @intCast(max_fds - 1);
+    try caps.renumberFd(3, highest);
+    try testing.expect(caps.fdAt(3) == null);
+    try testing.expectEqual(@as(u32, max_fds - 1), caps.fds.items.len - 1);
+    try testing.expect(caps.fdAt(highest) != null);
+
+    try testing.expectError(error.BadFd, caps.renumberFd(highest, 0xFFFF_FFFF));
+    try testing.expectError(error.BadFd, caps.renumberFd(highest, @intCast(max_fds)));
+    try testing.expect(caps.fdAt(highest) != null);
+
+    // The closed slot left behind stays reusable without growing the table.
+    const reused = try caps.allocFd(Fd.preopen(5, .{ .write = true }));
+    try testing.expectEqual(@as(u32, 3), reused);
+}
+
+test "allocFd enforces the descriptor table cap" {
+    var caps: Capabilities = try .init(testing.allocator);
+    defer caps.deinit();
+    try caps.fds.ensureTotalCapacity(caps.gpa, max_fds);
+    while (caps.fds.items.len < max_fds) try caps.fds.append(caps.gpa, Fd.standard(.stdin));
+
+    try testing.expectError(error.ProcessFdQuotaExceeded, caps.allocFd(Fd.standard(.stdin)));
+    try testing.expectEqual(@as(usize, max_fds), caps.fds.items.len);
+
+    try testing.expect(caps.closeFd(max_fds - 1));
+    const reused = try caps.allocFd(Fd.standard(.stdin));
+    try testing.expectEqual(@as(u32, max_fds - 1), reused);
 }

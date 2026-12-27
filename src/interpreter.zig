@@ -47,11 +47,11 @@ pub fn run(inst: *Instance) Trap!void {
             continue;
         }
         const instr = &vfn.code[frame.pc];
-        if (inst.fuel_remaining == 0) {
+        if (frame.inst.fuel_remaining == 0) {
             inst.trap_info = .{ .function = frame.func, .offset = instr.offset };
             return error.FuelExhausted;
         }
-        inst.fuel_remaining -= 1;
+        frame.inst.fuel_remaining -= 1;
         frame.pc += 1;
         execute(inst, frame, vfn, instr) catch |trap| {
             inst.trap_info = .{ .function = frame.func, .offset = instr.offset };
@@ -221,7 +221,9 @@ fn tableOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
             const table = owner.tables[tableIndexOf(instr.imm)];
             const delta = popI32(inst);
             const init = pop(inst);
-            const previous = table.grow(delta);
+            const cap: u64 = @min(table.max_elements, owner.limits.max_table_elements);
+            const next: u64 = @as(u64, table.size()) + delta;
+            const previous: i32 = if (next > cap) -1 else table.grow(delta);
             if (previous >= 0 and init != 0) {
                 // `Table.grow` fills new entries with null; wasm fills them
                 // with the init operand instead.
@@ -284,14 +286,7 @@ fn tableCopy(inst: *Instance, frame: *Frame, imm: Imm) Trap!void {
     if (@as(u64, src) + length > src_size) return error.TableOutOfBounds;
     if (@as(u64, dest) + length > dest_size) return error.TableOutOfBounds;
     if (length == 0) return;
-    const from: usize = src;
-    const to: usize = dest;
-    const count: usize = length;
-    // Distinct tables never alias, so the copy cannot overlap.
-    @memcpy(
-        dest_table.entries[to .. to + count],
-        src_table.entries[from .. from + count],
-    );
+    dest_table.copyFrom(src_table, dest, src, length) catch return error.TableOutOfBounds;
 }
 
 // ---- Memory operations ----
@@ -387,7 +382,15 @@ fn memoryOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
         .memory_size => push(inst, if (owner.memory_ptr) |memory| memory.sizePages() else 0),
         .memory_grow => {
             const delta = popI32(inst);
-            const previous: i32 = if (owner.memory_ptr) |memory| memory.grow(delta) else -1;
+            var previous: i32 = -1;
+            if (owner.memory_ptr) |memory| {
+                const cap: u32 = @min(
+                    @min(memory.max_pages, owner.limits.max_pages),
+                    Instance.max_memory_pages,
+                );
+                const next: u64 = @as(u64, memory.sizePages()) + delta;
+                if (next <= cap) previous = memory.grow(delta);
+            }
             pushI32(inst, @bitCast(previous));
         },
         .memory_init => try memoryInit(inst, owner, instr.imm),

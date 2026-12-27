@@ -26,6 +26,7 @@ const Fd = @import("Fd.zig");
 const Preview1 = @This();
 const func_count = 45;
 const module_name = "wasi_snapshot_preview1";
+const max_symlink_depth = 40;
 
 caps: *Capabilities,
 imports_table: [func_count]Import,
@@ -662,7 +663,7 @@ fn pathSymlink(call: *Call) Trap!void {
     const new_path = resolveGuest(mem, argU32(call, 3), argU32(call, 4)) catch |err| {
         return fail(call, err);
     };
-    validateLinkTarget(target) catch |err| return fail(call, err);
+    _ = validateLinkTarget(target) catch |err| return fail(call, err);
     doSymlink(self, io, fd, target, new_path) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
 }
@@ -895,12 +896,25 @@ fn fileOf(entry: *Fd) ?Io.File {
     };
 }
 
+/// A guest path resolved to an open parent directory plus one leaf name.
+/// Intermediate components are walked without following symlinks so a link
+/// inside a preopen cannot escape the sandbox.
+const Resolved = struct {
+    parent: DirHandle,
+    leaf: []const u8,
+
+    fn deinit(self: *Resolved, io: Io) void {
+        self.parent.deinit(io);
+        self.* = undefined;
+    }
+};
+
 fn openDirFd(self: *Preview1, io: Io, fd_index: u32) !DirHandle {
     const entry = self.caps.fdAt(fd_index) orelse return error.BadFd;
     return switch (entry.kind) {
         .preopen => |preopen_index| blk: {
             const preopen = self.caps.preopens.items[preopen_index];
-            const dir = try Io.Dir.cwd().openDir(io, preopen.path, .{ .iterate = true });
+            const dir = try openPreopenRoot(io, preopen.path);
             break :blk .{ .dir = dir, .ownership = .owned };
         },
         .dir => |dir| .{ .dir = dir, .ownership = .borrowed },
@@ -908,28 +922,133 @@ fn openDirFd(self: *Preview1, io: Io, fd_index: u32) !DirHandle {
     };
 }
 
-/// Resolves a guest path relative to a preopen directory, rejecting absolute
-/// paths, `..` components, and embedded NUL bytes.
-fn resolveGuest(mem: *Memory, ptr: u32, len: u32) ![]const u8 {
-    const raw = try mem.read(ptr, len);
-    if (raw.len == 0) return error.FileNotFound;
-    if (raw[0] == '/' or raw[0] == '\\') return error.NotCapable;
-    var parts = std.mem.splitScalar(u8, raw, '/');
-    while (parts.next()) |part| {
-        if (std.mem.eql(u8, part, "..")) return error.NotCapable;
-        if (std.mem.findScalar(u8, part, 0) != null) return error.BadPathName;
+fn openPreopenRoot(io: Io, path: []const u8) !Io.Dir {
+    if (Io.Dir.path.isAbsolute(path)) {
+        return Io.Dir.openDirAbsolute(io, path, .{ .iterate = true });
     }
-    return raw;
+    return Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
 }
 
-fn validateLinkTarget(target: []const u8) !void {
-    if (target.len == 0) return error.Inval;
-    if (target[0] == '/' or target[0] == '\\') return error.NotCapable;
-    var parts = std.mem.splitScalar(u8, target, '/');
+/// Consumes `base`, walks every component except the last with
+/// `follow_symlinks = false`, and copies the leaf name into `leaf_storage`.
+fn splitParent(
+    io: Io,
+    base: DirHandle,
+    path: []const u8,
+    leaf_storage: *[Io.Dir.max_name_bytes]u8,
+) !Resolved {
+    var handle = base;
+    errdefer handle.deinit(io);
+    var parts = std.mem.splitScalar(u8, path, '/');
+    var component = parts.next() orelse return error.FileNotFound;
+    while (true) {
+        const next = parts.next();
+        if (next == null) {
+            if (component.len == 0) return error.BadPathName;
+            if (component.len > leaf_storage.len) return error.NameTooLong;
+            @memcpy(leaf_storage[0..component.len], component);
+            return .{ .parent = handle, .leaf = leaf_storage[0..component.len] };
+        }
+        if (component.len != 0 and !std.mem.eql(u8, component, ".")) {
+            const child = openChildDir(io, handle.dir, component) catch |err| {
+                handle.deinit(io);
+                return err;
+            };
+            handle.deinit(io);
+            handle = .{ .dir = child, .ownership = .owned };
+        }
+        component = next.?;
+    }
+}
+
+/// Opens an intermediate component without following symlinks. Some kernels
+/// report ENOTDIR instead of ELOOP for a symlinked directory under NOFOLLOW, so
+/// disambiguate with a no-follow stat and report LOOP for symlinks.
+fn openChildDir(io: Io, dir: Io.Dir, component: []const u8) !Io.Dir {
+    return dir.openDir(io, component, .{
+        .iterate = true,
+        .access_sub_paths = true,
+        .follow_symlinks = false,
+    }) catch |err| {
+        if (err == error.NotDir) {
+            const stat = try dir.statFile(io, component, .{ .follow_symlinks = false });
+            if (stat.kind == .sym_link) return error.SymLinkLoop;
+        }
+        return err;
+    };
+}
+
+/// Resolves `path` under `fd` to its parent directory and leaf name. When
+/// `follow` is set, a leaf symlink is expanded manually and its target must
+/// stay inside the preopen (no absolute targets, no `..` components).
+fn resolvePath(
+    self: *Preview1,
+    io: Io,
+    fd: u32,
+    path: []const u8,
+    follow: bool,
+    leaf_storage: *[Io.Dir.max_name_bytes]u8,
+) !Resolved {
+    var base = try openDirFd(self, io, fd);
+    var current: []const u8 = path;
+    var target_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
+    var depth: u32 = 0;
+    while (true) {
+        var resolved = try splitParent(io, base, current, leaf_storage);
+        if (!follow or std.mem.eql(u8, resolved.leaf, ".")) return resolved;
+        const stat = resolved.parent.dir.statFile(io, resolved.leaf, .{
+            .follow_symlinks = false,
+        }) catch |err| switch (err) {
+            error.FileNotFound => return resolved,
+            else => {
+                resolved.deinit(io);
+                return err;
+            },
+        };
+        if (stat.kind != .sym_link) return resolved;
+        if (depth >= max_symlink_depth) {
+            resolved.deinit(io);
+            return error.SymLinkLoop;
+        }
+        depth += 1;
+        const n = resolved.parent.dir.readLink(io, resolved.leaf, &target_buffer) catch |err| {
+            resolved.deinit(io);
+            return err;
+        };
+        const target = validateLinkTarget(target_buffer[0..n]) catch |err| {
+            resolved.deinit(io);
+            return err;
+        };
+        // The link target is relative to the directory holding the link.
+        base = resolved.parent;
+        current = target;
+    }
+}
+
+/// Validates a guest-supplied or symlink-target path: non-empty, relative, no
+/// `..` components, no embedded NUL, and no trailing slashes.
+fn validatePathBytes(raw: []const u8) ![]const u8 {
+    if (raw.len == 0) return error.FileNotFound;
+    if (raw[0] == '/' or raw[0] == '\\') return error.NotCapable;
+    var end = raw.len;
+    while (end > 0 and raw[end - 1] == '/') end -= 1;
+    if (end == 0) return error.FileNotFound;
+    const trimmed = raw[0..end];
+    var parts = std.mem.splitScalar(u8, trimmed, '/');
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, "..")) return error.NotCapable;
         if (std.mem.findScalar(u8, part, 0) != null) return error.BadPathName;
     }
+    return trimmed;
+}
+
+fn resolveGuest(mem: *Memory, ptr: u32, len: u32) ![]const u8 {
+    return validatePathBytes(try mem.read(ptr, len));
+}
+
+fn validateLinkTarget(target: []const u8) ![]const u8 {
+    if (target.len == 0) return error.Inval;
+    return validatePathBytes(target);
 }
 
 fn allocateTo(file: Io.File, io: Io, end: u64) !void {
@@ -1224,14 +1343,16 @@ fn openEntry(
     const inheriting = request.inheriting & dir_entry.inheriting;
     const flags = request.fdflags & (abi.FDFLAGS_APPEND | abi.FDFLAGS_DSYNC |
         abi.FDFLAGS_NONBLOCK | abi.FDFLAGS_RSYNC | abi.FDFLAGS_SYNC);
-    var handle = try openDirFd(self, io, dir_fd);
-    defer handle.deinit(io);
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, dir_fd, path, request.follow, &leaf_storage);
+    defer resolved.deinit(io);
+    const parent = resolved.parent.dir;
+    const leaf = resolved.leaf;
     if (request.oflags & abi.OFLAGS_DIRECTORY != 0) {
-        const dir_options: Io.Dir.OpenOptions = .{
+        const dir = try parent.openDir(io, leaf, .{
             .iterate = true,
             .follow_symlinks = request.follow,
-        };
-        const dir = try handle.dir.openDir(io, path, dir_options);
+        });
         return .{
             .kind = .{ .dir = dir },
             .flags = flags,
@@ -1239,18 +1360,18 @@ fn openEntry(
             .inheriting = inheriting,
         };
     }
-    const file = try openFileWithin(handle.dir, io, path, wants_read, wants_write, request);
+    try guardCreateSymlink(parent, io, leaf, request);
+    const file = try openFileWithin(parent, io, leaf, wants_read, wants_write, request);
     const stat = file.stat(io) catch |err| {
         file.close(io);
         return err;
     };
     if (stat.kind == .directory) {
         file.close(io);
-        const dir = try handle.dir.openDir(
-            io,
-            path,
-            .{ .iterate = true, .follow_symlinks = request.follow },
-        );
+        const dir = try parent.openDir(io, leaf, .{
+            .iterate = true,
+            .follow_symlinks = request.follow,
+        });
         return .{
             .kind = .{ .dir = dir },
             .flags = flags,
@@ -1264,6 +1385,22 @@ fn openEntry(
         .rights = rights,
         .inheriting = inheriting,
     };
+}
+
+/// `createFile` has no no-follow option, so refuse to create through a leaf
+/// symlink when the guest did not ask to follow it.
+fn guardCreateSymlink(
+    parent: Io.Dir,
+    io: Io,
+    leaf: []const u8,
+    request: OpenRequest,
+) !void {
+    if (request.oflags & abi.OFLAGS_CREAT == 0 or request.follow) return;
+    const stat = parent.statFile(io, leaf, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    if (stat.kind == .sym_link) return error.SymLinkLoop;
 }
 
 fn openFileWithin(
@@ -1298,16 +1435,19 @@ fn openFileWithin(
 }
 
 fn doMkdir(self: *Preview1, io: Io, fd: u32, path: []const u8) !void {
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    try handle.dir.createDir(io, path, .default_dir);
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
+    defer resolved.deinit(io);
+    try resolved.parent.dir.createDir(io, resolved.leaf, .default_dir);
 }
 
 fn doPathStat(self: *Preview1, io: Io, fd: u32, path: []const u8, flags: u32) !abi.Filestat {
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    const stat = try handle.dir.statFile(io, path, .{
-        .follow_symlinks = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0,
+    const follow = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0;
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, path, follow, &leaf_storage);
+    defer resolved.deinit(io);
+    const stat = try resolved.parent.dir.statFile(io, resolved.leaf, .{
+        .follow_symlinks = follow,
     });
     return filestatFromStat(stat, filetypeOfKind(stat.kind));
 }
@@ -1320,10 +1460,12 @@ fn doPathSetTimes(
     flags: u32,
     times: TimesOptions,
 ) !void {
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    try handle.dir.setTimestamps(io, path, .{
-        .follow_symlinks = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0,
+    const follow = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0;
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, path, follow, &leaf_storage);
+    defer resolved.deinit(io);
+    try resolved.parent.dir.setTimestamps(io, resolved.leaf, .{
+        .follow_symlinks = follow,
         .access_timestamp = times.access,
         .modify_timestamp = times.modify,
     });
@@ -1338,13 +1480,20 @@ fn doLink(
     new_path: []const u8,
     old_flags: u32,
 ) !void {
-    var old_handle = try openDirFd(self, io, old_fd);
-    defer old_handle.deinit(io);
-    var new_handle = try openDirFd(self, io, new_fd);
-    defer new_handle.deinit(io);
-    try old_handle.dir.hardLink(old_path, new_handle.dir, new_path, io, .{
-        .follow_symlinks = old_flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0,
-    });
+    const follow = old_flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0;
+    var old_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var old_resolved = try resolvePath(self, io, old_fd, old_path, follow, &old_leaf_storage);
+    defer old_resolved.deinit(io);
+    var new_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var new_resolved = try resolvePath(self, io, new_fd, new_path, false, &new_leaf_storage);
+    defer new_resolved.deinit(io);
+    try old_resolved.parent.dir.hardLink(
+        old_resolved.leaf,
+        new_resolved.parent.dir,
+        new_resolved.leaf,
+        io,
+        .{ .follow_symlinks = follow },
+    );
 }
 
 fn doReadlink(
@@ -1357,22 +1506,25 @@ fn doReadlink(
     buf_len: u32,
 ) !u32 {
     const dest = try mutableBytes(mem, buf_ptr, buf_len);
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    const n = try handle.dir.readLink(io, path, dest);
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
+    defer resolved.deinit(io);
+    const n = try resolved.parent.dir.readLink(io, resolved.leaf, dest);
     return std.math.cast(u32, n) orelse return error.Overflow;
 }
 
 fn doDeleteDir(self: *Preview1, io: Io, fd: u32, path: []const u8) !void {
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    try handle.dir.deleteDir(io, path);
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
+    defer resolved.deinit(io);
+    try resolved.parent.dir.deleteDir(io, resolved.leaf);
 }
 
 fn doUnlink(self: *Preview1, io: Io, fd: u32, path: []const u8) !void {
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    try handle.dir.deleteFile(io, path);
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
+    defer resolved.deinit(io);
+    try resolved.parent.dir.deleteFile(io, resolved.leaf);
 }
 
 fn doRename(
@@ -1383,11 +1535,18 @@ fn doRename(
     new_fd: u32,
     new_path: []const u8,
 ) !void {
-    var old_handle = try openDirFd(self, io, old_fd);
-    defer old_handle.deinit(io);
-    var new_handle = try openDirFd(self, io, new_fd);
-    defer new_handle.deinit(io);
-    try old_handle.dir.rename(old_path, new_handle.dir, new_path, io);
+    var old_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var old_resolved = try resolvePath(self, io, old_fd, old_path, false, &old_leaf_storage);
+    defer old_resolved.deinit(io);
+    var new_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var new_resolved = try resolvePath(self, io, new_fd, new_path, false, &new_leaf_storage);
+    defer new_resolved.deinit(io);
+    try old_resolved.parent.dir.rename(
+        old_resolved.leaf,
+        new_resolved.parent.dir,
+        new_resolved.leaf,
+        io,
+    );
 }
 
 fn doSymlink(
@@ -1397,9 +1556,56 @@ fn doSymlink(
     target: []const u8,
     new_path: []const u8,
 ) !void {
-    var handle = try openDirFd(self, io, fd);
-    defer handle.deinit(io);
-    try handle.dir.symLink(io, target, new_path, .{});
+    var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
+    var resolved = try resolvePath(self, io, fd, new_path, false, &leaf_storage);
+    defer resolved.deinit(io);
+    try resolved.parent.dir.symLink(io, target, resolved.leaf, .{});
+}
+
+const PollPlan = struct {
+    elapsed: u64,
+    immediate: bool,
+};
+
+/// WASI `poll_oneoff` blocks until the first clock subscription is ready.
+/// Non-clock subscriptions are reported immediately as ENOTSUP, so when one is
+/// present the call does not sleep and only already-due clocks are emitted.
+fn planPoll(self: *Preview1, mem: *Memory, in_ptr: u32, count: u32) !PollPlan {
+    var immediate = false;
+    var earliest: ?u64 = null;
+    var index: u32 = 0;
+    while (index < count) : (index += 1) {
+        const sub = try readSubscription(mem, in_ptr, index);
+        if (sub.tag == abi.EVENTTYPE_CLOCK) {
+            const remaining = clockRemaining(self, sub.u.clock) orelse return error.Inval;
+            earliest = if (earliest) |value| @min(value, remaining) else remaining;
+        } else {
+            immediate = true;
+        }
+    }
+    return .{
+        .immediate = immediate,
+        .elapsed = if (immediate) 0 else (earliest orelse 0),
+    };
+}
+
+fn clockRemaining(self: *Preview1, clock: abi.SubscriptionClock) ?u64 {
+    if (!validClock(clock.id)) return null;
+    if (clock.flags & abi.SUBSCRIPTION_CLOCK_ABSTIME == 0) return clock.timeout;
+    const now = self.caps.clockNow(clock.id);
+    return if (clock.timeout <= now) 0 else clock.timeout - now;
+}
+
+/// Whether a clock subscription has reached its deadline after waiting
+/// `elapsed` nanoseconds from the start of the poll.
+fn clockDue(self: *Preview1, clock: abi.SubscriptionClock, elapsed: u64) bool {
+    if (!validClock(clock.id)) return true;
+    if (clock.flags & abi.SUBSCRIPTION_CLOCK_ABSTIME == 0) return clock.timeout <= elapsed;
+    const raw = self.caps.clockNow(clock.id);
+    // With a manual clock no host time passes during sleep; advance it by the
+    // duration we waited so absolute deadlines stay deterministic.
+    const now = if (self.caps.clock_source == .forced) raw +| elapsed else raw;
+    return clock.timeout <= now;
 }
 
 fn doPoll(
@@ -1413,38 +1619,42 @@ fn doPoll(
     if (count == 0) return error.Inval;
     try checkGuest(mem, in_ptr, @as(u64, count) * 48);
     try checkGuest(mem, out_ptr, @as(u64, count) * 32);
-    var wait_ns: u64 = 0;
+    const plan = try planPoll(self, mem, in_ptr, count);
+    if (plan.elapsed > 0) {
+        const duration: Io.Duration = .{ .nanoseconds = @intCast(plan.elapsed) };
+        try io.sleep(duration, .awake);
+    }
+    return emitPollEvents(self, mem, in_ptr, out_ptr, count, plan.elapsed);
+}
+
+fn emitPollEvents(
+    self: *Preview1,
+    mem: *Memory,
+    in_ptr: u32,
+    out_ptr: u32,
+    count: u32,
+    elapsed: u64,
+) !u32 {
+    var emitted: u32 = 0;
     var index: u32 = 0;
     while (index < count) : (index += 1) {
         const sub = try readSubscription(mem, in_ptr, index);
-        if (sub.tag != abi.EVENTTYPE_CLOCK) continue;
-        const remaining = clockWait(self, sub.u.clock) orelse return error.Inval;
-        wait_ns = @max(wait_ns, remaining);
-    }
-    if (wait_ns > 0) {
-        const duration: Io.Duration = .{ .nanoseconds = @intCast(wait_ns) };
-        try io.sleep(duration, .awake);
-    }
-    index = 0;
-    while (index < count) : (index += 1) {
-        const sub = try readSubscription(mem, in_ptr, index);
+        const ready = switch (sub.tag) {
+            abi.EVENTTYPE_CLOCK => clockDue(self, sub.u.clock, elapsed),
+            else => true,
+        };
+        if (!ready) continue;
         var buf: [32]u8 = undefined;
         abi.encodeEvent(&buf, pollEvent(sub));
-        try mem.write(try offset32(out_ptr, @as(u64, index) * 32), &buf);
+        try mem.write(try offset32(out_ptr, @as(u64, emitted) * 32), &buf);
+        emitted += 1;
     }
-    return count;
+    return emitted;
 }
 
 fn readSubscription(mem: *Memory, in_ptr: u32, index: u32) !abi.Subscription {
     const at = try offset32(in_ptr, @as(u64, index) * 48);
     return abi.decodeSubscription(try mem.read(at, 48));
-}
-
-fn clockWait(self: *Preview1, clock: abi.SubscriptionClock) ?u64 {
-    if (!validClock(clock.id)) return null;
-    if (clock.flags & abi.SUBSCRIPTION_CLOCK_ABSTIME == 0) return clock.timeout;
-    const now = self.caps.clockNow(clock.id);
-    return if (clock.timeout <= now) 0 else clock.timeout - now;
 }
 
 fn pollEvent(sub: abi.Subscription) abi.Event {
@@ -1859,6 +2069,9 @@ test "resolveGuest rejects escapes and absolute paths" {
     try testing.expectError(error.NotCapable, resolveGuest(&memory, 80, 6));
     try testing.expectError(error.BadPathName, resolveGuest(&memory, 112, 3));
     try testing.expectError(error.FileNotFound, resolveGuest(&memory, 0, 0));
+
+    try memory.write(128, "a/b/");
+    try testing.expectEqualStrings("a/b", try resolveGuest(&memory, 128, 4));
 }
 
 test "path_open writes and reads through a preopen" {
@@ -1948,4 +2161,345 @@ test "path_open writes and reads through a preopen" {
         try invoke(table, "fd_close", &close_args, &memory, @ptrCast(&preview)),
         .BADF,
     );
+}
+
+fn writeClockSub(mem: *Memory, at: u32, userdata: u64, timeout: u64, flags: u16) !void {
+    var buf: [48]u8 = undefined;
+    abi.encodeSubscription(&buf, .{
+        .userdata = userdata,
+        .tag = abi.EVENTTYPE_CLOCK,
+        .u = .{ .clock = .{
+            .id = abi.CLOCKID_MONOTONIC,
+            .timeout = timeout,
+            .precision = 0,
+            .flags = flags,
+        } },
+    });
+    try mem.write(at, &buf);
+}
+
+fn writeFdSub(mem: *Memory, at: u32, userdata: u64, tag: u8, fd: u32) !void {
+    var buf: [48]u8 = undefined;
+    abi.encodeSubscription(&buf, .{
+        .userdata = userdata,
+        .tag = tag,
+        .u = .{ .fd_readwrite = .{ .fd = fd } },
+    });
+    try mem.write(at, &buf);
+}
+
+test "fd_renumber maps overflow and invalid targets to BADF" {
+    var caps: Capabilities = try .initIo(testing.allocator, testing.io);
+    defer caps.deinit();
+    try caps.addPreopen("work", .{ .read = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const overflow_args = [_]u64{ 3, 0xFFFF_FFFF };
+    try expectErrno(
+        try invoke(table, "fd_renumber", &overflow_args, &memory, @ptrCast(&preview)),
+        .BADF,
+    );
+    const at_max_args = [_]u64{ 3, Capabilities.max_fds };
+    try expectErrno(
+        try invoke(table, "fd_renumber", &at_max_args, &memory, @ptrCast(&preview)),
+        .BADF,
+    );
+    const bad_from = [_]u64{ 99, 0 };
+    try expectErrno(
+        try invoke(table, "fd_renumber", &bad_from, &memory, @ptrCast(&preview)),
+        .BADF,
+    );
+
+    const prestat_args = [_]u64{ 3, 0 };
+    try expectErrno(
+        try invoke(table, "fd_prestat_get", &prestat_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+
+    const move_args = [_]u64{ 3, 5 };
+    try expectErrno(
+        try invoke(table, "fd_renumber", &move_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const moved_args = [_]u64{ 5, 0 };
+    try expectErrno(
+        try invoke(table, "fd_prestat_get", &moved_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try expectErrno(
+        try invoke(table, "fd_prestat_get", &prestat_args, &memory, @ptrCast(&preview)),
+        .BADF,
+    );
+}
+
+test "preopen confinement rejects intermediate and leaf symlink escapes" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [256]u8 = undefined;
+    const root_path = try std.mem.print(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var outside_name_buf: [64]u8 = undefined;
+    const outside_name = try std.mem.print(&outside_name_buf, "{s}-out", .{tmp.sub_path});
+    var outside_path_buf: [256]u8 = undefined;
+    const outside_path = try std.mem.print(&outside_path_buf, ".zig-cache/tmp/{s}", .{
+        outside_name,
+    });
+    const cwd = Io.Dir.cwd();
+    try cwd.createDir(io, outside_path, .default_dir);
+    defer cwd.deleteTree(io, outside_path) catch {};
+
+    var outside_dir = try cwd.openDir(io, outside_path, .{});
+    defer outside_dir.close(io);
+    try outside_dir.writeFile(io, .{ .sub_path = "secret.txt", .data = "outside-secret" });
+    var link_buf: [64]u8 = undefined;
+    const link_target = try std.mem.print(&link_buf, "../{s}", .{outside_name});
+    var leaf_buf: [96]u8 = undefined;
+    const leaf_target = try std.mem.print(&leaf_buf, "../{s}/secret.txt", .{outside_name});
+    try tmp.dir.symLink(io, link_target, "link", .{});
+    try tmp.dir.symLink(io, leaf_target, "leaf", .{});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(root_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const read_rights = abi.RIGHTS_FD_READ | abi.RIGHTS_FD_SEEK |
+        abi.RIGHTS_FD_TELL | abi.RIGHTS_FD_FILESTAT_GET;
+    const write_rights = read_rights | abi.RIGHTS_FD_WRITE;
+    try memory.write(0, "link/secret.txt");
+    try memory.write(32, "ok.txt");
+    try memory.write(48, "leaf");
+    try memory.write(64, "link");
+    try memory.write(352, "link/sub");
+
+    const open_link_no_follow = [_]u64{ 3, 0, 0, 15, 0, read_rights, 0, 0, 128 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_link_no_follow, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+    const open_link_follow = [_]u64{
+        3, abi.LOOKUPFLAGS_SYMLINK_FOLLOW, 0, 15, 0, read_rights, 0, 0, 128,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &open_link_follow, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+    const open_link_creat = [_]u64{
+        3, abi.LOOKUPFLAGS_SYMLINK_FOLLOW, 0, 15, abi.OFLAGS_CREAT, write_rights, 0, 0, 128,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &open_link_creat, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+    const stat_link_path = [_]u64{ 3, 0, 0, 15, 144 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_link_path, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+    const unlink_link_path = [_]u64{ 3, 0, 15 };
+    try expectErrno(
+        try invoke(table, "path_unlink_file", &unlink_link_path, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+    const mkdir_link_path = [_]u64{ 3, 352, 8 };
+    try expectErrno(
+        try invoke(table, "path_create_directory", &mkdir_link_path, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+
+    var secret_buf: [64]u8 = undefined;
+    const secret = try outside_dir.readFile(io, "secret.txt", &secret_buf);
+    try testing.expectEqualStrings("outside-secret", secret);
+
+    const open_leaf_no_follow = [_]u64{ 3, 0, 48, 4, 0, read_rights, 0, 0, 128 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_leaf_no_follow, &memory, @ptrCast(&preview)),
+        .LOOP,
+    );
+    const open_leaf_follow = [_]u64{
+        3, abi.LOOKUPFLAGS_SYMLINK_FOLLOW, 48, 4, 0, read_rights, 0, 0, 128,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &open_leaf_follow, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const stat_leaf_no_follow = [_]u64{ 3, 0, 48, 4, 144 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_leaf_no_follow, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const leaf_stat = abi.decodeFilestat(try memory.read(144, 64));
+    try testing.expectEqual(abi.FILETYPE_SYMBOLIC_LINK, leaf_stat.filetype);
+    const stat_leaf_follow = [_]u64{ 3, abi.LOOKUPFLAGS_SYMLINK_FOLLOW, 48, 4, 144 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_leaf_follow, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const readlink_leaf = [_]u64{ 3, 48, 4, 256, 96, 240 };
+    try expectErrno(
+        try invoke(table, "path_readlink", &readlink_leaf, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const used = abi.readU32(try memory.read(240, 4));
+    try testing.expectEqual(@as(u32, @intCast(leaf_target.len)), used);
+    try testing.expectEqualStrings(leaf_target, try memory.read(256, used));
+    const stat_link_leaf = [_]u64{ 3, 0, 64, 4, 144 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_link_leaf, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(
+        abi.FILETYPE_SYMBOLIC_LINK,
+        abi.decodeFilestat(try memory.read(144, 64)).filetype,
+    );
+
+    const open_ok = [_]u64{ 3, 0, 32, 6, abi.OFLAGS_CREAT, write_rights, 0, 0, 128 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_ok, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const fd = abi.readU32(try memory.read(128, 4));
+    try testing.expectEqual(@as(u32, 4), fd);
+    const stat_ok = [_]u64{ 3, abi.LOOKUPFLAGS_SYMLINK_FOLLOW, 32, 6, 144 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_ok, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(
+        abi.FILETYPE_REGULAR_FILE,
+        abi.decodeFilestat(try memory.read(144, 64)).filetype,
+    );
+    const close_ok = [_]u64{fd};
+    try expectErrno(
+        try invoke(table, "fd_close", &close_ok, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+}
+
+test "poll_oneoff blocks only until the earliest clock is ready" {
+    const io = testing.io;
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const ms = std.time.ns_per_ms;
+    try writeClockSub(&memory, 0, 0xAA, 20 * ms, 0);
+    try writeClockSub(&memory, 48, 0xBB, 200 * ms, 0);
+    const args = [_]u64{ 0, 128, 2, 224 };
+    const start = Io.Timestamp.now(io, .awake).nanoseconds;
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const elapsed = Io.Timestamp.now(io, .awake).nanoseconds - start;
+    try testing.expect(elapsed < 150 * ms);
+    try testing.expect(elapsed >= 15 * ms);
+    try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(224, 4)));
+    const event = abi.decodeEvent(try memory.read(128, 32));
+    try testing.expectEqual(@as(u64, 0xAA), event.userdata);
+    try testing.expectEqual(@as(u16, 0), event.@"error");
+    try testing.expectEqual(abi.EVENTTYPE_CLOCK, event.type);
+}
+
+test "poll_oneoff returns due zero-timeout clocks immediately" {
+    const io = testing.io;
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const ms = std.time.ns_per_ms;
+    try writeClockSub(&memory, 0, 0x11, 0, 0);
+    try writeClockSub(&memory, 48, 0x22, 200 * ms, 0);
+    const args = [_]u64{ 0, 128, 2, 224 };
+    const start = Io.Timestamp.now(io, .awake).nanoseconds;
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const elapsed = Io.Timestamp.now(io, .awake).nanoseconds - start;
+    try testing.expect(elapsed < 50 * ms);
+    try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(224, 4)));
+    const event = abi.decodeEvent(try memory.read(128, 32));
+    try testing.expectEqual(@as(u64, 0x11), event.userdata);
+    try testing.expectEqual(@as(u16, 0), event.@"error");
+}
+
+test "poll_oneoff reports non-clock subscriptions immediately as ENOTSUP" {
+    const io = testing.io;
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const ms = std.time.ns_per_ms;
+    try writeFdSub(&memory, 0, 0xCC, abi.EVENTTYPE_FD_READ, 0);
+    try writeClockSub(&memory, 48, 0xDD, 500 * ms, 0);
+    const args = [_]u64{ 0, 128, 2, 224 };
+    const start = Io.Timestamp.now(io, .awake).nanoseconds;
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const elapsed = Io.Timestamp.now(io, .awake).nanoseconds - start;
+    try testing.expect(elapsed < 100 * ms);
+    try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(224, 4)));
+    const event = abi.decodeEvent(try memory.read(128, 32));
+    try testing.expectEqual(@as(u64, 0xCC), event.userdata);
+    try testing.expectEqual(abi.ERRNO_NOTSUP, event.@"error");
+    try testing.expectEqual(abi.EVENTTYPE_FD_READ, event.type);
+}
+
+test "poll_oneoff honors absolute and relative deadlines with a manual clock" {
+    const io = testing.io;
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    caps.setClock(1_000_000_000);
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const ms = std.time.ns_per_ms;
+    try writeClockSub(&memory, 0, 0x31, 10 * ms, 0);
+    const future = 1_000_000_000 + 20 * ms;
+    try writeClockSub(&memory, 48, 0x32, future, abi.SUBSCRIPTION_CLOCK_ABSTIME);
+    const past = 1_000_000_000 - 5;
+    try writeClockSub(&memory, 96, 0x33, past, abi.SUBSCRIPTION_CLOCK_ABSTIME);
+
+    const args = [_]u64{ 0, 192, 3, 288 };
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(288, 4)));
+    const event = abi.decodeEvent(try memory.read(192, 32));
+    try testing.expectEqual(@as(u64, 0x33), event.userdata);
+
+    try writeClockSub(&memory, 0, 0x41, 10 * ms, 0);
+    try writeClockSub(&memory, 48, 0x42, future, abi.SUBSCRIPTION_CLOCK_ABSTIME);
+    const args_two = [_]u64{ 0, 192, 2, 288 };
+    const start = Io.Timestamp.now(io, .awake).nanoseconds;
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args_two, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const elapsed = Io.Timestamp.now(io, .awake).nanoseconds - start;
+    try testing.expect(elapsed < 100 * ms);
+    try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(288, 4)));
+    const second = abi.decodeEvent(try memory.read(192, 32));
+    try testing.expectEqual(@as(u64, 0x41), second.userdata);
 }

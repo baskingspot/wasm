@@ -50,7 +50,7 @@ const Valtype = value_mod.Valtype;
 const Value = value_mod.Value;
 
 /// WebAssembly 2.0 caps linear memory at 65536 64 KiB pages.
-const max_memory_pages: u32 = 65_536;
+pub const max_memory_pages: u32 = 65_536;
 
 pub const Instance = @This();
 
@@ -116,14 +116,34 @@ pub const WasmResolved = struct {
     func_type: FuncType,
 };
 
+const core_ops: Funcref.Ops = .{ .retain = &coreRetainOpaque, .release = &coreReleaseOpaque };
+
+fn coreRetainOpaque(context: *anyopaque) void {
+    const core: *Core = @ptrCast(@alignCast(context));
+    core.retainRef();
+}
+
+fn coreReleaseOpaque(context: *anyopaque) void {
+    const core: *Core = @ptrCast(@alignCast(context));
+    core.releaseRef();
+}
+
 /// Stable per-instance link state shared with owned funcref handles.
 ///
 /// `Instance` values are returned and stored by value, so their address moves.
 /// Owned handles point at this heap block instead, which stays put for the
-/// lifetime of the instance. The resource fields mirror the owning `Instance`
-/// and are fixed after `spawn`; the buffers they reference are shared.
+/// lifetime of the instance. The Core is reference counted: the owning
+/// Instance holds one reference, and tables/globals holding this Core's owned
+/// handles hold additional references. When the last reference drops,
+/// `destroy` frees every runtime resource and the owned module copy (if any).
 pub const Core = struct {
     module: *const Module,
+    /// Heap copy of the module for Cores that outlive the caller's `Module`.
+    owned_module: ?*Module = null,
+    gpa: Allocator,
+    limits: Limits,
+    refs: u32 = 1,
+    fuel_remaining: u64,
     memory_ptr: ?*Memory,
     tables: []*Table,
     globals: []*Global,
@@ -131,10 +151,70 @@ pub const Core = struct {
     funcrefs: []Funcref.Obj,
     data_dropped: []bool,
     elem_dropped: []bool,
-    /// Set once an owned handle to this instance has been handed out. If
-    /// spawning then fails, the instance stays alive because a shared table
-    /// may still reference that handle.
-    escaped: bool = false,
+
+    pub fn retainRef(self: *Core) void {
+        self.refs += 1;
+    }
+
+    pub fn releaseRef(self: *Core) void {
+        assert(self.refs > 0);
+        self.refs -= 1;
+        if (self.refs == 0) self.destroy();
+    }
+
+    /// Makes sure `module` points at a Core-owned copy so the Core can outlive
+    /// the embedder's original `Module`. Returns false on allocation failure.
+    pub fn ensureOwnedModule(self: *Core) bool {
+        if (self.owned_module != null) return true;
+        const owned = self.gpa.create(Module) catch return false;
+        owned.* = Module.compile(self.gpa, self.module.bytes, .{}) catch {
+            self.gpa.destroy(owned);
+            return false;
+        };
+        self.owned_module = owned;
+        self.module = owned;
+        return true;
+    }
+
+    fn destroy(self: *Core) void {
+        const gpa = self.gpa;
+        const raw = &self.module.raw;
+
+        // Owned globals and tables first: their deinits release handles from
+        // other Cores. Handles owned by this Core are skipped by the owner
+        // check, so they never self-retain.
+        const gstart: usize = @intCast(importCount(raw, .global));
+        for (0..raw.globals.len) |i| {
+            const global = self.globals[gstart + i];
+            global.deinit();
+            gpa.destroy(global);
+        }
+        if (raw.memories.len > 0) {
+            if (self.memory_ptr) |linear| {
+                linear.deinit();
+                gpa.destroy(linear);
+            }
+            self.memory_ptr = null;
+        }
+        const tstart: usize = @intCast(importCount(raw, .table));
+        for (0..raw.tables.len) |i| {
+            const table = self.tables[tstart + i];
+            table.deinit();
+            gpa.destroy(table);
+        }
+        gpa.free(self.funcs);
+        gpa.free(self.tables);
+        gpa.free(self.globals);
+        gpa.free(self.funcrefs);
+        gpa.free(self.data_dropped);
+        gpa.free(self.elem_dropped);
+        if (self.owned_module) |module| {
+            module.deinit();
+            gpa.destroy(module);
+            self.owned_module = null;
+        }
+        gpa.destroy(self);
+    }
 
     /// Resolves a function index through any `.foreign` imports to the
     /// ultimate host binding or wasm function. Chains are acyclic by
@@ -175,7 +255,6 @@ pub const Core = struct {
     /// Owned handle for `index` in this instance's function index space.
     pub fn funcRefHandle(self: *Core, index: u32) ?u64 {
         if (index >= self.funcrefs.len) return null;
-        self.escaped = true;
         return Funcref.owned(&self.funcrefs[index]);
     }
 
@@ -238,15 +317,15 @@ values: []u64,
 sp: u32,
 frames: []Frame,
 fp: u32,
-fuel_remaining: u64,
 trap_info: TrapInfo,
 exit_code: ?u32,
 core: *Core,
 funcrefs: []Funcref.Obj,
 
-/// Allocations owned by an in-progress `spawn`. On error `cleanupSpawnFailure`
-/// either frees them or transfers them to a zombie attached to an imported
-/// table that received an owned handle.
+/// Allocations owned by an in-progress `spawn`. On early errors
+/// `cleanupSpawnFailure` frees them directly; once the Core is complete,
+/// cleanup releases the spawn Instance's Core reference so tables/globals that
+/// retained the Core keep it alive and destroy it on their last release.
 const SpawnState = struct {
     gpa: Allocator,
     raw: *const RawModule,
@@ -264,148 +343,31 @@ const SpawnState = struct {
     globals_ready: bool = false,
     memory_owned: ?*Memory = null,
     tables_ready: bool = false,
+    core_ready: bool = false,
 };
-
-/// Failed instance kept alive by the shared table(s) that received its
-/// handles. `refs` counts attached tables; the last release destroys it.
-const Zombie = struct {
-    gpa: Allocator,
-    module: *Module,
-    inst: Instance,
-    refs: usize,
-};
-
-fn destroyZombieCb(context: *anyopaque) void {
-    const zombie: *Zombie = @ptrCast(@alignCast(context));
-    zombie.refs -= 1;
-    if (zombie.refs > 0) return;
-    destroyZombie(zombie);
-}
-
-fn destroyZombie(zombie: *Zombie) void {
-    const gpa = zombie.gpa;
-    const inst = &zombie.inst;
-    const raw = &zombie.module.raw;
-
-    const gstart: usize = @intCast(importCount(raw, .global));
-    for (0..raw.globals.len) |i| gpa.destroy(inst.globals[gstart + i]);
-    if (raw.memories.len > 0) {
-        if (inst.memory_ptr) |linear| {
-            linear.deinit();
-            gpa.destroy(linear);
-        }
-    }
-    const tstart: usize = @intCast(importCount(raw, .table));
-    for (0..raw.tables.len) |i| {
-        const table = inst.tables[tstart + i];
-        table.deinit();
-        gpa.destroy(table);
-    }
-    gpa.free(inst.funcs);
-    gpa.free(inst.tables);
-    gpa.free(inst.globals);
-    gpa.free(inst.data_dropped);
-    gpa.free(inst.elem_dropped);
-    gpa.free(inst.funcrefs);
-    gpa.destroy(inst.core);
-    zombie.module.deinit();
-    gpa.destroy(zombie.module);
-    gpa.destroy(zombie);
-}
-
-fn tableHoldsHandleTo(table: *const Table, core: *Core) bool {
-    const context: *anyopaque = @ptrCast(core);
-    for (table.entries) |handle| {
-        if (Funcref.obj(handle)) |object| {
-            if (object.instance == context) return true;
-        }
-    }
-    return false;
-}
-
-/// Transfers a failed spawn's resources to a zombie attached to each imported
-/// table holding one of its owned handles. Returns false when no imported
-/// table references the core, in which case the caller frees normally.
-fn retainFailedInstance(state: *const SpawnState, inst: *Instance) bool {
-    const gpa = state.gpa;
-    const core = state.core orelse return false;
-    const tables = state.tables orelse return false;
-    const raw = state.raw;
-    const import_tables: usize = @intCast(importCount(raw, .table));
-
-    var targets: usize = 0;
-    var i: usize = 0;
-    while (i < import_tables) : (i += 1) {
-        const table = tables[i];
-        if (!tableHoldsHandleTo(table, core)) continue;
-        var duplicate = false;
-        var j: usize = 0;
-        while (j < i) : (j += 1) {
-            if (tables[j] == table) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (!duplicate) targets += 1;
-    }
-    if (targets == 0) return false;
-
-    const owned_module = gpa.create(Module) catch return false;
-    owned_module.* = Module.compile(gpa, state.module.bytes, .{}) catch {
-        gpa.destroy(owned_module);
-        return false;
-    };
-    const zombie = gpa.create(Zombie) catch {
-        owned_module.deinit();
-        gpa.destroy(owned_module);
-        return false;
-    };
-    zombie.* = .{
-        .gpa = gpa,
-        .module = owned_module,
-        .inst = inst.*,
-        .refs = targets,
-    };
-    zombie.inst.module = owned_module;
-    zombie.inst.values = &.{};
-    zombie.inst.frames = &.{};
-    core.module = owned_module;
-
-    i = 0;
-    while (i < import_tables) : (i += 1) {
-        const table = tables[i];
-        if (!tableHoldsHandleTo(table, core)) continue;
-        var duplicate = false;
-        var j: usize = 0;
-        while (j < i) : (j += 1) {
-            if (tables[j] == table) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate) continue;
-        const attached: bool = blk: {
-            table.retain(@ptrCast(zombie), &destroyZombieCb) catch break :blk false;
-            break :blk true;
-        };
-        // On allocation failure the reference is not attached, so count it
-        // anyway; the zombie stays alive longer instead of dangling.
-        if (!attached) zombie.refs += 1;
-    }
-    return true;
-}
 
 fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
     const gpa = state.gpa;
     const raw = state.raw;
-    // Execution stacks are only used by the root instance; retained zombies
-    // resolve resources through their Core, so free these buffers either way.
+    // Execution stacks belong to the root Instance, not the Core.
     if (state.frames) |buf| gpa.free(buf);
     if (state.values) |buf| gpa.free(buf);
-    if (state.core) |core| {
-        if (core.escaped and retainFailedInstance(state, inst)) return;
+
+    if (state.core_ready) {
+        const core = state.core.?;
+        if (core.refs > 1) {
+            if (!core.ensureOwnedModule()) {
+                // OOM: keep the spawn reference so the Core is never freed
+                // while tables/globals still point at its handles.
+                return;
+            }
+        }
+        core.releaseRef();
+        return;
     }
 
+    // Early failure: no handle escaped to an external table or global yet, so
+    // free everything directly.
     if (state.elem_dropped) |buf| gpa.free(buf);
     if (state.data_dropped) |buf| gpa.free(buf);
     if (state.tables_ready) {
@@ -422,7 +384,11 @@ fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
     }
     if (state.globals_ready) {
         const start: usize = @intCast(importCount(raw, .global));
-        for (0..raw.globals.len) |i| gpa.destroy(inst.globals[start + i]);
+        for (0..raw.globals.len) |i| {
+            const global = inst.globals[start + i];
+            global.deinit();
+            gpa.destroy(global);
+        }
     }
     if (state.core) |core| gpa.destroy(core);
     if (state.funcrefs) |buf| gpa.free(buf);
@@ -461,6 +427,11 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
     state.core = core;
     core.* = .{
         .module = module,
+        .owned_module = null,
+        .gpa = gpa,
+        .limits = limits,
+        .refs = 1,
+        .fuel_remaining = limits.fuel,
         .memory_ptr = null,
         .tables = tables,
         .globals = globals,
@@ -468,10 +439,13 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .funcrefs = funcrefs,
         .data_dropped = &.{},
         .elem_dropped = &.{},
-        .escaped = false,
     };
     for (funcrefs, 0..) |*slot, i| {
-        slot.* = .{ .instance = @ptrCast(core), .func_index = @intCast(i) };
+        slot.* = .{
+            .instance = @ptrCast(core),
+            .func_index = @intCast(i),
+            .ops = &core_ops,
+        };
     }
 
     inst = .{
@@ -488,7 +462,6 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .sp = 0,
         .frames = &.{},
         .fp = 0,
-        .fuel_remaining = limits.fuel,
         .trap_info = .{},
         .exit_code = null,
         .core = core,
@@ -518,6 +491,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
     core.memory_ptr = inst.memory_ptr;
     core.data_dropped = data_dropped;
     core.elem_dropped = elem_dropped;
+    state.core_ready = true;
 
     try inst.initSegments(raw, diagnostics);
 
@@ -543,7 +517,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
             => unreachable,
             else => |spawn_trap| {
                 const info = inst.trap_info;
-                setDiagnostics(diagnostics, info.offset, start_index, @errorName(spawn_trap));
+                setDiagnostics(diagnostics, info.offset, info.function, @errorName(spawn_trap));
                 return spawn_trap;
             },
         };
@@ -553,18 +527,18 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 
 pub fn deinit(self: *Instance) void {
     const gpa = self.gpa;
-    self.destroyDefinedGlobals();
-    self.destroyDefinedMemory();
-    self.destroyDefinedTables();
-    gpa.free(self.funcs);
-    gpa.free(self.tables);
-    gpa.free(self.globals);
-    gpa.free(self.data_dropped);
-    gpa.free(self.elem_dropped);
     gpa.free(self.values);
     gpa.free(self.frames);
-    gpa.free(self.funcrefs);
-    gpa.destroy(self.core);
+    const core = self.core;
+    if (core.refs > 1) {
+        if (!core.ensureOwnedModule()) {
+            // OOM: keep our reference so the Core is not destroyed while
+            // external tables/globals still reference its handles.
+            self.* = undefined;
+            return;
+        }
+    }
+    core.releaseRef();
     self.* = undefined;
 }
 
@@ -664,7 +638,7 @@ pub fn trap(self: *const Instance) TrapInfo {
 }
 
 pub fn fuel(self: *const Instance) u64 {
-    return self.fuel_remaining;
+    return self.core.fuel_remaining;
 }
 
 /// Owned handle for function `index` in this instance, or null when out of
@@ -734,9 +708,11 @@ fn pushResolvedWasmFrame(self: *Instance, resolved: WasmResolved) Trap!void {
     const base = self.sp - param_count;
     const depth: usize = self.fp;
     if (depth >= self.frames.len) return error.CallDepthExhausted;
+    if (depth >= owner.limits.max_call_depth) return error.CallDepthExhausted;
     const top: u64 = @as(u64, base) + vfn.local_count + vfn.max_stack;
     const capacity: u64 = self.values.len;
     if (top > capacity) return error.OperandStackExhausted;
+    if (top > owner.limits.max_values) return error.OperandStackExhausted;
 
     const local_end = base + vfn.local_count;
     if (local_end > self.sp) @memset(self.values[self.sp..local_end], 0);
@@ -782,6 +758,7 @@ pub fn invokeHostIn(
         return;
     }
     const result_values = view.results();
+    if (result_values.len != ftype.results.len) return error.HostTrap;
     for (result_values, 0..) |value, i| {
         self.values[@as(usize, base) + i] =
             owner.valueToSlot(value) catch return error.HostTrap;
@@ -825,6 +802,7 @@ fn invokeTopLevelHost(self: *Instance, resolved: HostResolved) Trap!void {
     try resolved.binding.function(&view);
     if (self.exit_code != null) return;
     const result_values = view.results();
+    if (result_values.len != ftype.results.len) return error.HostTrap;
     for (result_values, 0..) |value, i| {
         self.values[i] = owner.valueToSlot(value) catch return error.HostTrap;
     }
@@ -947,13 +925,14 @@ fn initDefinedGlobals(self: *Instance, raw: *const RawModule) SpawnError!void {
     for (defs, 0..) |def, i| {
         const slot = try self.evalConst(def.init);
         const global = try self.gpa.create(Global);
-        // Store the raw slot so owned funcref handles from `ref.func` and
-        // imported funcref globals survive initialization intact.
-        global.* = .{
-            .valtype = def.type.valtype,
-            .mutability = mutabilityOf(def.type),
-            .slot = slot,
-        };
+        // Store the raw slot with this Core as owner so owned handles from
+        // `ref.func` and imported funcref globals keep their owner alive.
+        global.* = Global.initSlot(
+            def.type.valtype,
+            mutabilityOf(def.type),
+            @ptrCast(self.core),
+            slot,
+        );
         self.globals[start + i] = global;
         built += 1;
     }
@@ -1003,6 +982,7 @@ fn initDefinedTables(
             self.gpa.destroy(table);
             return err;
         };
+        table.owner = @ptrCast(self.core);
         self.tables[start + i] = table;
         built += 1;
     }
@@ -1224,12 +1204,10 @@ fn mutabilityOf(global_type: GlobalType) Global.Mutability {
 }
 
 fn destroyOwnedGlobals(self: *Instance, start: usize, count: usize) void {
-    for (self.globals[start .. start + count]) |global| self.gpa.destroy(global);
-}
-
-fn destroyDefinedGlobals(self: *Instance) void {
-    const start: usize = @intCast(importCount(&self.module.raw, .global));
-    self.destroyOwnedGlobals(start, self.module.raw.globals.len);
+    for (self.globals[start .. start + count]) |global| {
+        global.deinit();
+        self.gpa.destroy(global);
+    }
 }
 
 fn destroyOwnedTables(self: *Instance, start: usize, count: usize) void {
@@ -1237,19 +1215,6 @@ fn destroyOwnedTables(self: *Instance, start: usize, count: usize) void {
         table.deinit();
         self.gpa.destroy(table);
     }
-}
-
-fn destroyDefinedTables(self: *Instance) void {
-    const start: usize = @intCast(importCount(&self.module.raw, .table));
-    self.destroyOwnedTables(start, self.module.raw.tables.len);
-}
-
-fn destroyDefinedMemory(self: *Instance) void {
-    if (self.module.raw.memories.len == 0) return;
-    const owned = self.memory_ptr orelse return;
-    owned.deinit();
-    self.gpa.destroy(owned);
-    self.memory_ptr = null;
 }
 
 // ---- Comptime argument conversion for `Instance.call` ----
@@ -2123,7 +2088,7 @@ test "failed spawn retains instance on imported table and frees on table deinit"
     defer a.deinit();
 
     try testing.expectEqual(@as(i32, 7), (try a.call("call", .{0})).single().i32);
-    // `table.deinit` runs last and destroys the retained zombie.
+    // `table.deinit` runs last and destroys the retained writer Core.
 }
 
 test "failed spawn with only its own table frees normally" {
@@ -2137,4 +2102,370 @@ test "failed spawn with only its own table frees normally" {
         error.MemoryOutOfBounds,
         Instance.spawn(gpa, &module, .{}),
     );
+}
+
+/// Module that imports a mutable funcref global and exports `set`, which
+/// stores `ref.func $f` into it.
+fn buildGlobalSetter(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x00\x00" });
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("g");
+    imports.byte(0x03);
+    imports.byte(0x70);
+    imports.byte(0x01);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{ 0, 1 });
+    w.exportSection(&.{.{ .name = "set", .kind = 0, .index = 1 }});
+    const elem_sec = [_]u8{ 0x01, 0x03, 0x00, 0x01, 0x00 };
+    w.section(9, &elem_sec);
+    const f_body = [_]u8{ 0, 0x41, 42, 0x0b };
+    const set_body = [_]u8{ 0, 0xd2, 0x00, 0x24, 0x00, 0x0b };
+    w.codeSection(&.{ &f_body, &set_body });
+}
+
+/// Module whose start function stores `ref.func $f` into an imported mutable
+/// funcref global and then traps with `unreachable`.
+fn buildFailedStartGlobalSetter(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x00\x00" });
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("g");
+    imports.byte(0x03);
+    imports.byte(0x70);
+    imports.byte(0x01);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{ 0, 1 });
+    const start_sec = [_]u8{0x01};
+    w.section(8, &start_sec);
+    const elem_sec = [_]u8{ 0x01, 0x03, 0x00, 0x01, 0x00 };
+    w.section(9, &elem_sec);
+    const f_body = [_]u8{ 0, 0x41, 42, 0x0b };
+    const start_body = [_]u8{ 0, 0xd2, 0x00, 0x24, 0x00, 0x00, 0x0b };
+    w.codeSection(&.{ &f_body, &start_body });
+}
+
+/// Module exporting `f` of type () -> () with 40 i32 locals.
+fn buildLocalsFunc(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x00"});
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "f", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0x01, 40, 0x7f, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Module exporting `spin`, an infinite `loop { br 0 }`.
+fn buildSpinFunc(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x00"});
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "spin", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Module importing a void function from `module`/`field` and exporting
+/// `run` that calls it.
+fn buildVoidImportCaller(
+    gpa: Allocator,
+    w: *TestWasm,
+    module: []const u8,
+    field: []const u8,
+) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x00"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name(module);
+    imports.name(field);
+    imports.byte(0x00);
+    imports.leb(0);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "run", .kind = 0, .index = 1 }});
+    const body = [_]u8{ 0, 0x10, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Module importing a memory and exporting `grow(i32) -> i32`.
+fn buildMemoryGrowConsumer(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x01\x7f\x01\x7f"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("mem");
+    imports.byte(0x02);
+    imports.byte(0x00);
+    imports.leb(1);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "grow", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x20, 0, 0x40, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Module importing a table and exporting `grow(i32) -> i32`.
+fn buildTableGrowConsumer(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x01\x7f\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "grow", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0xd0, 0x70, 0x20, 0x00, 0xfc, 0x0f, 0x00, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Module importing an i32-returning host function `bad` and exporting `run`.
+fn buildHostResultCaller(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("bad");
+    imports.byte(0x00);
+    imports.leb(0);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "run", .kind = 0, .index = 1 }});
+    const body = [_]u8{ 0, 0x10, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+test "imported global retains writer core after instance deinit" {
+    const gpa = testing.allocator;
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
+
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildGlobalSetter(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "g", .global = &global }};
+    var inst: Instance = try .spawn(gpa, &module, .{ .imports = &imports });
+    _ = try inst.call("set", .{});
+    inst.deinit();
+    // The original module is freed; the Core keeps its own compiled copy.
+    module.deinit();
+
+    try testing.expectEqual(@as(?FuncRef, 0), global.getValue().funcref);
+    global.deinit();
+}
+
+test "failed spawn retains writer core via imported global" {
+    const gpa = testing.allocator;
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
+
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildFailedStartGlobalSetter(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "g", .global = &global }};
+    try testing.expectError(
+        error.Unreachable,
+        Instance.spawn(gpa, &module, .{ .imports = &imports }),
+    );
+    module.deinit();
+
+    try testing.expectEqual(@as(?FuncRef, 0), global.getValue().funcref);
+    global.deinit();
+}
+
+test "shared table keeps writer core alive after instance deinit" {
+    const gpa = testing.allocator;
+    var table: Table = try .init(gpa, 1, 1);
+    defer table.deinit();
+
+    var writer_wire: TestWasm = undefined;
+    defer writer_wire.deinit();
+    try buildSharedTableWriter(gpa, &writer_wire);
+    var module_b: Module = try .compile(gpa, writer_wire.list.items, .{});
+    const b_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &b_imports });
+    b.deinit();
+    module_b.deinit();
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildTableCaller(gpa, &caller_wire);
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const a_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &a_imports });
+    defer a.deinit();
+
+    try testing.expectEqual(@as(i32, 0xc3), (try a.call("call", .{0})).single().i32);
+}
+
+test "cross-instance call enforces callee max_values" {
+    const gpa = testing.allocator;
+    var locals_wire: TestWasm = undefined;
+    defer locals_wire.deinit();
+    try buildLocalsFunc(gpa, &locals_wire);
+    var module_b: Module = try .compile(gpa, locals_wire.list.items, .{});
+    defer module_b.deinit();
+    var b: Instance = try .spawn(gpa, &module_b, .{ .limits = .{ .max_values = 16 } });
+    defer b.deinit();
+
+    try testing.expectError(error.OperandStackExhausted, b.call("f", .{}));
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildVoidImportCaller(gpa, &caller_wire, "B", "f");
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const imports = [_]Import{.{
+        .module = "B",
+        .name = "f",
+        .wasm_func = .{ .target = @ptrCast(b.core), .func_index = 0 },
+    }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &imports });
+    defer a.deinit();
+
+    try testing.expectError(error.OperandStackExhausted, a.call("run", .{}));
+}
+
+test "cross-instance call charges callee fuel" {
+    const gpa = testing.allocator;
+    var spin_wire: TestWasm = undefined;
+    defer spin_wire.deinit();
+    try buildSpinFunc(gpa, &spin_wire);
+    var module_b: Module = try .compile(gpa, spin_wire.list.items, .{});
+    defer module_b.deinit();
+    var b: Instance = try .spawn(gpa, &module_b, .{ .limits = .{ .fuel = 5 } });
+    defer b.deinit();
+
+    try testing.expectError(error.FuelExhausted, b.call("spin", .{}));
+
+    var b2: Instance = try .spawn(gpa, &module_b, .{ .limits = .{ .fuel = 5 } });
+    defer b2.deinit();
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildVoidImportCaller(gpa, &caller_wire, "B", "spin");
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const imports = [_]Import{.{
+        .module = "B",
+        .name = "spin",
+        .wasm_func = .{ .target = @ptrCast(b2.core), .func_index = 0 },
+    }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &imports });
+    defer a.deinit();
+
+    const before = a.fuel();
+    try testing.expectError(error.FuelExhausted, a.call("run", .{}));
+    try testing.expectEqual(@as(u64, 0), b2.fuel());
+    try testing.expect(a.fuel() < before);
+}
+
+test "imported memory and table growth respect importing limits" {
+    const gpa = testing.allocator;
+    var host_memory: Memory = try .init(gpa, 1, 100);
+    defer host_memory.deinit();
+
+    var mem_wire: TestWasm = undefined;
+    defer mem_wire.deinit();
+    try buildMemoryGrowConsumer(gpa, &mem_wire);
+    var module_m: Module = try .compile(gpa, mem_wire.list.items, .{});
+    defer module_m.deinit();
+    const mem_imports = [_]Import{.{ .module = "env", .name = "mem", .memory = &host_memory }};
+    var mi: Instance = try .spawn(gpa, &module_m, .{
+        .imports = &mem_imports,
+        .limits = .{ .max_pages = 1 },
+    });
+    defer mi.deinit();
+
+    try testing.expectEqual(@as(i32, -1), (try mi.call("grow", .{1})).single().i32);
+    try testing.expectEqual(@as(u32, 1), host_memory.sizePages());
+    try testing.expectError(
+        error.MemoryLimitExceeded,
+        Instance.spawn(gpa, &module_m, .{
+            .imports = &mem_imports,
+            .limits = .{ .max_pages = 0 },
+        }),
+    );
+
+    var table: Table = try .init(gpa, 1, 100);
+    defer table.deinit();
+
+    var tab_wire: TestWasm = undefined;
+    defer tab_wire.deinit();
+    try buildTableGrowConsumer(gpa, &tab_wire);
+    var module_t: Module = try .compile(gpa, tab_wire.list.items, .{});
+    defer module_t.deinit();
+    const tab_imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var ti: Instance = try .spawn(gpa, &module_t, .{
+        .imports = &tab_imports,
+        .limits = .{ .max_table_elements = 1 },
+    });
+    defer ti.deinit();
+
+    try testing.expectEqual(@as(i32, -1), (try ti.call("grow", .{1})).single().i32);
+    try testing.expectEqual(@as(u32, 1), table.size());
+    try testing.expectError(
+        error.TableLimitExceeded,
+        Instance.spawn(gpa, &module_t, .{
+            .imports = &tab_imports,
+            .limits = .{ .max_table_elements = 0 },
+        }),
+    );
+}
+
+test "host that leaves results unwritten traps with HostTrap" {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildHostResultCaller(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+    const imports = [_]Import{.{ .module = "env", .name = "bad", .func = &noopHost }};
+    var inst: Instance = try .spawn(gpa, &module, .{ .imports = &imports });
+    defer inst.deinit();
+    try testing.expectError(error.HostTrap, inst.call("run", .{}));
+}
+
+/// Module exporting `r`, which recursively calls itself.
+fn buildRecursiveFunc(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x00"});
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "r", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x10, 0, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+test "cross-instance call enforces callee max_call_depth" {
+    const gpa = testing.allocator;
+    var rec_wire: TestWasm = undefined;
+    defer rec_wire.deinit();
+    try buildRecursiveFunc(gpa, &rec_wire);
+    var module_b: Module = try .compile(gpa, rec_wire.list.items, .{});
+    defer module_b.deinit();
+    var b: Instance = try .spawn(gpa, &module_b, .{ .limits = .{ .max_call_depth = 2 } });
+    defer b.deinit();
+    try testing.expectError(error.CallDepthExhausted, b.call("r", .{}));
+
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildVoidImportCaller(gpa, &caller_wire, "B", "r");
+    var module_a: Module = try .compile(gpa, caller_wire.list.items, .{});
+    defer module_a.deinit();
+    const imports = [_]Import{.{
+        .module = "B",
+        .name = "r",
+        .wasm_func = .{ .target = @ptrCast(b.core), .func_index = 0 },
+    }};
+    var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &imports });
+    defer a.deinit();
+    try testing.expectError(error.CallDepthExhausted, a.call("run", .{}));
 }

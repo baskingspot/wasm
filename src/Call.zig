@@ -32,13 +32,25 @@ pub fn init(
     assert(func_type.params.len <= max_results);
     assert(func_type.results.len <= max_results);
     assert(args_slice.len == func_type.params.len);
-    return .{
+    var call: Call = .{
         .func_type = func_type,
         .arg_values = args_slice,
         .mem = mem,
         .ctx = ctx,
         .exit_slot = exit_slot,
     };
+    // Seed result slots with type-correct defaults so a host that leaves a
+    // slot unwritten can never expose an undefined Value tag.
+    for (func_type.results, 0..) |valtype, i| {
+        call.result_values[i] = switch (valtype) {
+            .i32 => .{ .i32 = 0 },
+            .i64 => .{ .i64 = 0 },
+            .f32 => .{ .f32 = 0 },
+            .f64 => .{ .f64 = 0 },
+            .funcref => .{ .funcref = null },
+        };
+    }
+    return call;
 }
 
 pub fn arg(self: *const Call, i: u32) Value {
@@ -76,8 +88,7 @@ pub fn setResult(self: *Call, i: u32, value: Value) void {
 }
 
 pub fn results(self: *const Call) []const Value {
-    const count: usize = self.resultCount();
-    return self.result_values[0..count];
+    return self.result_values[0..self.result_len];
 }
 
 pub fn memory(self: *const Call) ?*Memory {
@@ -123,6 +134,13 @@ test "args and results follow the function type" {
     try testing.expectEqual(@as(usize, 2), out.len);
     try testing.expectEqual(@as(i64, -9), out[0].i64);
     try testing.expectEqual(@as(?u32, 3), out[1].funcref);
+
+    // No result written yet: results() is empty rather than exposing slots.
+    var fresh: Call = .init(&func_type, &arg_list, null, null, null);
+    try testing.expectEqual(@as(usize, 0), fresh.results().len);
+    fresh.setResult(0, .{ .i64 = 5 });
+    try testing.expectEqual(@as(usize, 1), fresh.results().len);
+    try testing.expectEqual(@as(i64, 5), fresh.results()[0].i64);
 }
 
 test "memory context and exit slot" {

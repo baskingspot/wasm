@@ -23,6 +23,9 @@ pub const Error = error{ TypeMismatch, ImmutableGlobal };
 valtype: Valtype,
 mutability: Mutability,
 slot: u64,
+/// Core pointer for instance-defined globals; null for host-created globals.
+/// Handles whose owner differs from this value are retained while stored.
+owner: ?*anyopaque = null,
 
 pub fn init(valtype: Valtype, mutability: Mutability, value: Value) Global {
     assert(value.valtype() == valtype);
@@ -30,7 +33,42 @@ pub fn init(valtype: Valtype, mutability: Mutability, value: Value) Global {
         .valtype = valtype,
         .mutability = mutability,
         .slot = encodeValue(value),
+        .owner = null,
     };
+}
+
+/// Creates a global from a raw slot with a known owner. Used for defined
+/// globals: the slot may be an owned funcref handle from another Core, which
+/// is retained before being stored.
+pub fn initSlot(
+    valtype: Valtype,
+    mutability: Mutability,
+    owner: ?*anyopaque,
+    slot: u64,
+) Global {
+    var global: Global = .{
+        .valtype = valtype,
+        .mutability = mutability,
+        .slot = 0,
+        .owner = owner,
+    };
+    global.setSlot(slot);
+    return global;
+}
+
+/// Releases a stored owned funcref handle and invalidates the global. Host
+/// globals must call this before discarding the struct.
+pub fn deinit(self: *Global) void {
+    if (self.tracks(self.slot)) Funcref.release(self.slot);
+    self.* = undefined;
+}
+
+/// True when `handle` is an owned handle whose Core is not this global's
+/// owner, so it needs a retain/release pair here.
+fn tracks(self: *const Global, handle: u64) bool {
+    if (self.valtype != .funcref) return false;
+    const handle_owner = Funcref.owner(handle) orelse return false;
+    return if (self.owner) |self_owner| handle_owner != self_owner else true;
 }
 
 /// Raw slot read for the interpreter. The slot is a handle for funcref
@@ -40,9 +78,14 @@ pub fn getSlot(self: *const Global) u64 {
 }
 
 /// Raw slot write for the interpreter. Validation guarantees the global is
-/// mutable and the slot's type matches the declared valtype.
+/// mutable and the slot's type matches the declared valtype. The new handle
+/// is retained before the old one is released so storing the same handle is
+/// safe.
 pub fn setSlot(self: *Global, slot: u64) void {
+    if (self.tracks(slot)) Funcref.retain(slot);
+    const old = self.slot;
     self.slot = slot;
+    if (self.tracks(old)) Funcref.release(old);
 }
 
 pub fn getValue(self: *const Global) Value {
@@ -54,7 +97,7 @@ pub fn getValue(self: *const Global) Value {
 pub fn setValue(self: *Global, value: Value) Error!void {
     if (self.mutability == .constant) return error.ImmutableGlobal;
     if (value.valtype() != self.valtype) return error.TypeMismatch;
-    self.slot = encodeValue(value);
+    self.setSlot(encodeValue(value));
 }
 
 /// Encodes i32/f32 into the low 32 bits zero-extended, i64/f64 across all 64
@@ -126,9 +169,26 @@ test "funcref encoding is null=0 and relative handles otherwise" {
     try testing.expectEqual(@as(?FuncRef, null), global.getValue().funcref);
 }
 
+const RefProbe = struct {
+    retains: u32 = 0,
+    releases: u32 = 0,
+};
+
+fn probeRetain(context: *anyopaque) void {
+    const probe: *RefProbe = @ptrCast(@alignCast(context));
+    probe.retains += 1;
+}
+
+fn probeRelease(context: *anyopaque) void {
+    const probe: *RefProbe = @ptrCast(@alignCast(context));
+    probe.releases += 1;
+}
+
+const test_ops: Funcref.Ops = .{ .retain = &probeRetain, .release = &probeRelease };
+
 test "raw slots preserve owned handles and getValue decodes them" {
-    var instance_tag: u32 = 0;
-    var object: Funcref.Obj = .{ .instance = &instance_tag, .func_index = 7 };
+    var probe: RefProbe = .{};
+    var object: Funcref.Obj = .{ .instance = &probe, .func_index = 7, .ops = &test_ops };
     const handle = Funcref.owned(&object);
 
     var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
@@ -136,10 +196,35 @@ test "raw slots preserve owned handles and getValue decodes them" {
     global.setSlot(handle);
     try testing.expectEqual(handle, global.getSlot());
     try testing.expectEqual(@as(?FuncRef, 7), global.getValue().funcref);
+    try testing.expectEqual(@as(u32, 1), probe.retains);
+    try testing.expectEqual(@as(u32, 0), probe.releases);
 
-    // Relative handles also decode, resolving in the reader's own space.
+    // Storing the same handle retains before releasing, keeping the count.
+    global.setSlot(handle);
+    try testing.expectEqual(@as(u32, 2), probe.retains);
+    try testing.expectEqual(@as(u32, 1), probe.releases);
+
+    // Relative handles also decode, resolving in the reader's own space and
+    // releasing the previous owned handle.
     global.setSlot(Funcref.relative(3));
     try testing.expectEqual(@as(?FuncRef, 3), global.getValue().funcref);
+    try testing.expectEqual(@as(u32, 2), probe.releases);
+
+    global.setSlot(handle);
+    global.deinit();
+    try testing.expectEqual(@as(u32, 3), probe.retains);
+    try testing.expectEqual(@as(u32, 3), probe.releases);
+}
+
+test "owned globals skip retaining handles from their own owner" {
+    var probe: RefProbe = .{};
+    var object: Funcref.Obj = .{ .instance = &probe, .func_index = 2, .ops = &test_ops };
+    const handle = Funcref.owned(&object);
+    var global: Global = .initSlot(.funcref, .mutable, @ptrCast(&probe), handle);
+    global.setSlot(handle);
+    global.deinit();
+    try testing.expectEqual(@as(u32, 0), probe.retains);
+    try testing.expectEqual(@as(u32, 0), probe.releases);
 }
 
 test "setValue rejects immutability and type mismatches" {
