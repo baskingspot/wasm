@@ -619,7 +619,7 @@ pub fn i64ExtendI32U(a: u32) u64 {
 pub fn i32TruncF32S(a: u32) Error!u32 {
     if (isNanF32(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF32(a));
-    if (t < -2147483648.0 or t >= 2147483648.0) return trap(error.InvalidConversionToInteger);
+    if (t < -2147483648.0 or t >= 2147483648.0) return trap(error.IntegerOverflow);
     const r: i32 = @intFromFloat(t);
     return asU32(r);
 }
@@ -627,7 +627,7 @@ pub fn i32TruncF32S(a: u32) Error!u32 {
 pub fn i32TruncF32U(a: u32) Error!u32 {
     if (isNanF32(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF32(a));
-    if (t < 0.0 or t >= 4294967296.0) return trap(error.InvalidConversionToInteger);
+    if (t < 0.0 or t >= 4294967296.0) return trap(error.IntegerOverflow);
     const r: u32 = @intFromFloat(t);
     return r;
 }
@@ -635,7 +635,7 @@ pub fn i32TruncF32U(a: u32) Error!u32 {
 pub fn i32TruncF64S(a: u64) Error!u32 {
     if (isNanF64(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF64(a));
-    if (t < -2147483648.0 or t >= 2147483648.0) return trap(error.InvalidConversionToInteger);
+    if (t < -2147483648.0 or t >= 2147483648.0) return trap(error.IntegerOverflow);
     const r: i32 = @intFromFloat(t);
     return asU32(r);
 }
@@ -643,7 +643,7 @@ pub fn i32TruncF64S(a: u64) Error!u32 {
 pub fn i32TruncF64U(a: u64) Error!u32 {
     if (isNanF64(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF64(a));
-    if (t < 0.0 or t >= 4294967296.0) return trap(error.InvalidConversionToInteger);
+    if (t < 0.0 or t >= 4294967296.0) return trap(error.IntegerOverflow);
     const r: u32 = @intFromFloat(t);
     return r;
 }
@@ -652,7 +652,7 @@ pub fn i64TruncF32S(a: u32) Error!u64 {
     if (isNanF32(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF32(a));
     const out_of_range = t < -9223372036854775808.0 or t >= 9223372036854775808.0;
-    if (out_of_range) return trap(error.InvalidConversionToInteger);
+    if (out_of_range) return trap(error.IntegerOverflow);
     const r: i64 = @intFromFloat(t);
     return asU64(r);
 }
@@ -660,7 +660,7 @@ pub fn i64TruncF32S(a: u32) Error!u64 {
 pub fn i64TruncF32U(a: u32) Error!u64 {
     if (isNanF32(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF32(a));
-    if (t < 0.0 or t >= 18446744073709551616.0) return trap(error.InvalidConversionToInteger);
+    if (t < 0.0 or t >= 18446744073709551616.0) return trap(error.IntegerOverflow);
     const r: u64 = @intFromFloat(t);
     return r;
 }
@@ -669,7 +669,7 @@ pub fn i64TruncF64S(a: u64) Error!u64 {
     if (isNanF64(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF64(a));
     const out_of_range = t < -9223372036854775808.0 or t >= 9223372036854775808.0;
-    if (out_of_range) return trap(error.InvalidConversionToInteger);
+    if (out_of_range) return trap(error.IntegerOverflow);
     const r: i64 = @intFromFloat(t);
     return asU64(r);
 }
@@ -677,7 +677,7 @@ pub fn i64TruncF64S(a: u64) Error!u64 {
 pub fn i64TruncF64U(a: u64) Error!u64 {
     if (isNanF64(a)) return trap(error.InvalidConversionToInteger);
     const t = @trunc(asF64(a));
-    if (t < 0.0 or t >= 18446744073709551616.0) return trap(error.InvalidConversionToInteger);
+    if (t < 0.0 or t >= 18446744073709551616.0) return trap(error.IntegerOverflow);
     const r: u64 = @intFromFloat(t);
     return r;
 }
@@ -1365,51 +1365,39 @@ test "i32 trunc from f32 checks range and NaN" {
     try testing.expectEqual(@as(u32, 0xffff_ffff), try i32TruncF32S(asF32Bits(-1.9)));
     try testing.expectEqual(@as(u32, 2147483520), try i32TruncF32S(asF32Bits(2147483520.0)));
     try testing.expectEqual(@as(u32, 0x8000_0000), try i32TruncF32S(asF32Bits(-2147483648.0)));
-    try testing.expectError(
-        error.InvalidConversionToInteger,
-        i32TruncF32S(asF32Bits(2147483648.0)),
-    );
-    try testing.expectError(
-        error.InvalidConversionToInteger,
-        i32TruncF32S(asF32Bits(-2147483904.0)),
-    );
+    try testing.expectError(error.IntegerOverflow, i32TruncF32S(asF32Bits(2147483648.0)));
+    try testing.expectError(error.IntegerOverflow, i32TruncF32S(asF32Bits(-2147483904.0)));
+    // NaN traps with invalid conversion; infinities overflow.
     try testing.expectError(error.InvalidConversionToInteger, i32TruncF32S(0x7fc0_0001));
-    try testing.expectError(error.InvalidConversionToInteger, i32TruncF32S(0x7f80_0000));
-    try testing.expectError(error.InvalidConversionToInteger, i32TruncF32S(0xff80_0000));
+    try testing.expectError(error.InvalidConversionToInteger, i32TruncF32S(0xffc0_0001));
+    try testing.expectError(error.IntegerOverflow, i32TruncF32S(0x7f80_0000));
+    try testing.expectError(error.IntegerOverflow, i32TruncF32S(0xff80_0000));
 
     try testing.expectEqual(@as(u32, 0), try i32TruncF32U(asF32Bits(-0.9)));
     try testing.expectEqual(@as(u32, 1), try i32TruncF32U(asF32Bits(1.9)));
     try testing.expectEqual(@as(u32, 4294967040), try i32TruncF32U(asF32Bits(4294967040.0)));
-    try testing.expectError(error.InvalidConversionToInteger, i32TruncF32U(asF32Bits(-1.0)));
-    try testing.expectError(
-        error.InvalidConversionToInteger,
-        i32TruncF32U(asF32Bits(4294967296.0)),
-    );
+    try testing.expectError(error.IntegerOverflow, i32TruncF32U(asF32Bits(-1.0)));
+    try testing.expectError(error.IntegerOverflow, i32TruncF32U(asF32Bits(4294967296.0)));
     try testing.expectError(error.InvalidConversionToInteger, i32TruncF32U(0x7f80_0001));
-    try testing.expectError(error.InvalidConversionToInteger, i32TruncF32U(0xff80_0000));
+    try testing.expectError(error.IntegerOverflow, i32TruncF32U(0x7f80_0000));
+    try testing.expectError(error.IntegerOverflow, i32TruncF32U(0xff80_0000));
 }
 
 test "i32 trunc from f64 checks fractional boundaries" {
     try testing.expectEqual(@as(u32, 2147483647), try i32TruncF64S(asF64Bits(2147483647.9)));
     try testing.expectEqual(@as(u32, 0x8000_0000), try i32TruncF64S(asF64Bits(-2147483648.9)));
-    try testing.expectError(
-        error.InvalidConversionToInteger,
-        i32TruncF64S(asF64Bits(2147483648.0)),
-    );
-    try testing.expectError(
-        error.InvalidConversionToInteger,
-        i32TruncF64S(asF64Bits(-2147483649.0)),
-    );
+    try testing.expectError(error.IntegerOverflow, i32TruncF64S(asF64Bits(2147483648.0)));
+    try testing.expectError(error.IntegerOverflow, i32TruncF64S(asF64Bits(-2147483649.0)));
     try testing.expectError(error.InvalidConversionToInteger, i32TruncF64S(0x7ff8_0000_0000_0001));
+    try testing.expectError(error.IntegerOverflow, i32TruncF64S(0x7ff0_0000_0000_0000));
+    try testing.expectError(error.IntegerOverflow, i32TruncF64S(0xfff0_0000_0000_0000));
 
     try testing.expectEqual(@as(u32, 4294967295), try i32TruncF64U(asF64Bits(4294967295.9)));
     try testing.expectEqual(@as(u32, 0), try i32TruncF64U(asF64Bits(-0.9)));
-    try testing.expectError(
-        error.InvalidConversionToInteger,
-        i32TruncF64U(asF64Bits(4294967296.0)),
-    );
-    try testing.expectError(error.InvalidConversionToInteger, i32TruncF64U(asF64Bits(-1.0)));
-    try testing.expectError(error.InvalidConversionToInteger, i32TruncF64U(0xfff0_0000_0000_0000));
+    try testing.expectError(error.IntegerOverflow, i32TruncF64U(asF64Bits(4294967296.0)));
+    try testing.expectError(error.IntegerOverflow, i32TruncF64U(asF64Bits(-1.0)));
+    try testing.expectError(error.InvalidConversionToInteger, i32TruncF64U(0x7ff8_0000_0000_0001));
+    try testing.expectError(error.IntegerOverflow, i32TruncF64U(0xfff0_0000_0000_0000));
 }
 
 test "i64 trunc from f32 checks range and NaN" {
@@ -1424,15 +1412,16 @@ test "i64 trunc from f32 checks range and NaN" {
     try testing.expectEqual(@as(u64, 1), try i64TruncF32S(asF32Bits(1.9)));
     try testing.expectEqual(@as(u64, 0xffff_ffff_ffff_ffff), try i64TruncF32S(asF32Bits(-1.9)));
     try testing.expectError(
-        error.InvalidConversionToInteger,
+        error.IntegerOverflow,
         i64TruncF32S(asF32Bits(9223372036854775808.0)),
     );
     try testing.expectError(
-        error.InvalidConversionToInteger,
+        error.IntegerOverflow,
         i64TruncF32S(asF32Bits(-9223373136366403584.0)),
     );
     try testing.expectError(error.InvalidConversionToInteger, i64TruncF32S(0x7fc0_0001));
-    try testing.expectError(error.InvalidConversionToInteger, i64TruncF32S(0xff80_0000));
+    try testing.expectError(error.IntegerOverflow, i64TruncF32S(0x7f80_0000));
+    try testing.expectError(error.IntegerOverflow, i64TruncF32S(0xff80_0000));
 
     try testing.expectEqual(
         @as(u64, 18446742974197923840),
@@ -1440,11 +1429,12 @@ test "i64 trunc from f32 checks range and NaN" {
     );
     try testing.expectEqual(@as(u64, 0), try i64TruncF32U(asF32Bits(-0.9)));
     try testing.expectError(
-        error.InvalidConversionToInteger,
+        error.IntegerOverflow,
         i64TruncF32U(asF32Bits(18446744073709551616.0)),
     );
-    try testing.expectError(error.InvalidConversionToInteger, i64TruncF32U(asF32Bits(-1.0)));
-    try testing.expectError(error.InvalidConversionToInteger, i64TruncF32U(0x7f80_0000));
+    try testing.expectError(error.IntegerOverflow, i64TruncF32U(asF32Bits(-1.0)));
+    try testing.expectError(error.InvalidConversionToInteger, i64TruncF32U(0x7fc0_0001));
+    try testing.expectError(error.IntegerOverflow, i64TruncF32U(0x7f80_0000));
 }
 
 test "i64 trunc from f64 checks range and NaN" {
@@ -1459,15 +1449,16 @@ test "i64 trunc from f64 checks range and NaN" {
     try testing.expectEqual(@as(u64, 1), try i64TruncF64S(asF64Bits(1.9)));
     try testing.expectEqual(@as(u64, 0xffff_ffff_ffff_ffff), try i64TruncF64S(asF64Bits(-1.9)));
     try testing.expectError(
-        error.InvalidConversionToInteger,
+        error.IntegerOverflow,
         i64TruncF64S(asF64Bits(9223372036854775808.0)),
     );
     try testing.expectError(
-        error.InvalidConversionToInteger,
+        error.IntegerOverflow,
         i64TruncF64S(asF64Bits(-9223372036854777856.0)),
     );
     try testing.expectError(error.InvalidConversionToInteger, i64TruncF64S(0x7ff0_0000_0000_0001));
-    try testing.expectError(error.InvalidConversionToInteger, i64TruncF64S(0xfff0_0000_0000_0000));
+    try testing.expectError(error.IntegerOverflow, i64TruncF64S(0x7ff0_0000_0000_0000));
+    try testing.expectError(error.IntegerOverflow, i64TruncF64S(0xfff0_0000_0000_0000));
 
     try testing.expectEqual(
         @as(u64, 18446744073709549568),
@@ -1475,10 +1466,13 @@ test "i64 trunc from f64 checks range and NaN" {
     );
     try testing.expectEqual(@as(u64, 0), try i64TruncF64U(asF64Bits(-0.9)));
     try testing.expectError(
-        error.InvalidConversionToInteger,
+        error.IntegerOverflow,
         i64TruncF64U(asF64Bits(18446744073709551616.0)),
     );
-    try testing.expectError(error.InvalidConversionToInteger, i64TruncF64U(asF64Bits(-1.0)));
+    try testing.expectError(error.IntegerOverflow, i64TruncF64U(asF64Bits(-1.0)));
+    try testing.expectError(error.InvalidConversionToInteger, i64TruncF64U(0x7ff0_0000_0000_0001));
+    try testing.expectError(error.IntegerOverflow, i64TruncF64U(0x7ff0_0000_0000_0000));
+    try testing.expectError(error.IntegerOverflow, i64TruncF64U(0xfff0_0000_0000_0000));
 }
 
 test "i32 saturating truncations" {
