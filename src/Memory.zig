@@ -4,13 +4,14 @@
 
 const std = @import("std");
 const assert = std.debug.assert;
+const math = std.math;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 pub const Memory = @This();
 
+pub const Error = error{MemoryOutOfBounds};
 pub const page_size: u32 = 64 * 1024;
-pub const max_pages_limit: u32 = 65_536;
 
 bytes: []u8,
 pages: u32,
@@ -22,24 +23,16 @@ const Range = struct {
     stop: usize,
 };
 
-pub fn init(
-    gpa: Allocator,
-    initial_pages: u32,
-    max_pages: u32,
-) error{ OutOfMemory, MemoryLimitExceeded }!Memory {
-    if (initial_pages > max_pages or max_pages > max_pages_limit) {
-        return error.MemoryLimitExceeded;
-    }
-    const byte_len = pageBytes(initial_pages) orelse return error.OutOfMemory;
+/// Allocates zeroed bytes for `pages` pages. Requires `pages <= max_pages`;
+/// growth stops at `max_pages`.
+pub fn init(gpa: Allocator, pages: u32, max_pages: u32) error{OutOfMemory}!Memory {
+    assert(pages <= max_pages);
+    const byte_len = math.cast(usize, @as(u64, pages) * page_size) orelse
+        return error.OutOfMemory;
     const bytes = try gpa.alloc(u8, byte_len);
     // Guest memory starts zeroed; the buffer never holds secrets.
     @memset(bytes, 0);
-    return .{
-        .bytes = bytes,
-        .pages = initial_pages,
-        .max_pages = max_pages,
-        .gpa = gpa,
-    };
+    return .{ .bytes = bytes, .pages = pages, .max_pages = max_pages, .gpa = gpa };
 }
 
 pub fn deinit(self: *Memory) void {
@@ -51,12 +44,12 @@ pub fn sizePages(self: *const Memory) u32 {
     return self.pages;
 }
 
-pub fn read(self: *const Memory, offset: u32, len: u32) error{MemoryOutOfBounds}![]const u8 {
+pub fn read(self: *const Memory, offset: u32, len: u32) Error![]const u8 {
     const range = self.checkedRange(offset, len) orelse return error.MemoryOutOfBounds;
     return self.bytes[range.start..range.stop];
 }
 
-pub fn write(self: *Memory, offset: u32, data: []const u8) error{MemoryOutOfBounds}!void {
+pub fn write(self: *Memory, offset: u32, data: []const u8) Error!void {
     const range = self.checkedRange(offset, data.len) orelse return error.MemoryOutOfBounds;
     @memcpy(self.bytes[range.start..range.stop], data);
 }
@@ -65,30 +58,25 @@ pub fn write(self: *Memory, offset: u32, data: []const u8) error{MemoryOutOfBoun
 /// failure. Existing bytes are preserved and new pages are zeroed.
 pub fn grow(self: *Memory, delta: u32) i32 {
     const old_pages = self.pages;
+    const old_i32: i32 = math.cast(i32, old_pages) orelse return -1;
     const new_pages: u64 = @as(u64, old_pages) + delta;
     if (new_pages > self.max_pages) return -1;
-    if (delta == 0) return @intCast(old_pages);
+    if (delta == 0) return old_i32;
 
-    const new_len = pageBytes(@intCast(new_pages)) orelse return -1;
+    const new_len = math.cast(usize, new_pages * @as(u64, page_size)) orelse return -1;
     const old_len = self.bytes.len;
     const new_bytes = self.gpa.realloc(self.bytes, new_len) catch return -1;
-    // New pages are zero; guest memory holds no secrets.
+    // New pages are zero; guest memory never holds secrets.
     @memset(new_bytes[old_len..], 0);
     self.bytes = new_bytes;
     self.pages = @intCast(new_pages);
-    return @intCast(old_pages);
+    return old_i32;
 }
 
 fn checkedRange(self: *const Memory, offset: u32, len: u64) ?Range {
-    const end = @as(u64, offset) + len;
+    const end: u64 = @as(u64, offset) + len;
     if (end > self.bytes.len) return null;
-    const start: usize = offset;
-    return .{ .start = start, .stop = @intCast(end) };
-}
-
-fn pageBytes(pages: u32) ?usize {
-    const bytes = @as(u64, pages) * page_size;
-    return std.math.cast(usize, bytes);
+    return .{ .start = @intCast(offset), .stop = @intCast(end) };
 }
 
 test "init zeroes pages and reports size" {
@@ -102,15 +90,18 @@ test "init zeroes pages and reports size" {
     try testing.expectEqual(@as(u8, 0), page[page_size - 1]);
 }
 
-test "init rejects limits above the cap" {
-    try testing.expectError(error.MemoryLimitExceeded, Memory.init(testing.allocator, 3, 2));
-    try testing.expectError(
-        error.MemoryLimitExceeded,
-        Memory.init(testing.allocator, 0, max_pages_limit + 1),
-    );
-    var memory: Memory = try .init(testing.allocator, 0, 0);
+test "zero pages init is growable" {
+    var memory: Memory = try .init(testing.allocator, 0, 2);
     defer memory.deinit();
+
     try testing.expectEqual(@as(u32, 0), memory.sizePages());
+    try testing.expectEqual(@as(usize, 0), memory.bytes.len);
+    try testing.expectEqual(@as(i32, 0), memory.grow(0));
+
+    try testing.expectEqual(@as(i32, 0), memory.grow(2));
+    try testing.expectEqual(@as(u32, 2), memory.sizePages());
+    try testing.expectEqual(@as(u8, 0), (try memory.read(0, page_size))[0]);
+    try testing.expectEqual(@as(i32, -1), memory.grow(1));
 }
 
 test "read and write bounds" {
@@ -124,6 +115,7 @@ test "read and write bounds" {
     try testing.expectError(error.MemoryOutOfBounds, memory.read(page_size - 2, 4));
     try testing.expectError(error.MemoryOutOfBounds, memory.read(0xFFFF_FFF0, 0x20));
     try testing.expectError(error.MemoryOutOfBounds, memory.write(page_size - 2, "abc"));
+    try testing.expectError(error.MemoryOutOfBounds, memory.read(page_size + 1, 0));
 
     // A failed write leaves memory untouched.
     try testing.expectEqual(@as(u8, 0), (try memory.read(page_size - 2, 1))[0]);

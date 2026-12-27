@@ -1,182 +1,150 @@
-//! Host call view handed to a `HostFn`. Arguments and results travel as
-//! instance stack slots; `Call` converts them using the import's `FuncType`.
+//! Host call view handed to a `HostFn`: typed arguments, a fixed result
+//! buffer, optional memory, host context, and the instance exit slot.
 
 const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
-const Memory = @import("Memory.zig");
+const Memory = @import("Memory.zig").Memory;
 const values = @import("Value.zig");
+const FuncType = values.FuncType;
 const max_results = values.max_results;
 const Valtype = values.Valtype;
 const Value = values.Value;
 
 pub const Call = @This();
 
-params: []const Valtype,
-results: []const Valtype,
-arg_slots: []const u64,
-result_slots: []u64,
-arg_buf: [max_results]Value = undefined,
-memory_ptr: ?*Memory = null,
-context_ptr: ?*anyopaque = null,
-exit_code: ?u32 = null,
+func_type: *const FuncType,
+arg_values: []const Value,
+result_values: [max_results]Value = undefined,
+result_len: u8 = 0,
+mem: ?*Memory = null,
+ctx: ?*anyopaque = null,
+exit_slot: ?*?u32 = null,
 
-/// Builds a call view and decodes `arg_slots` into `arg_buf` so `args()`
-/// returns a contiguous slice. `arg` and `setResult` also work on a literal.
 pub fn init(
-    params: []const Valtype,
-    results: []const Valtype,
-    arg_slots: []const u64,
-    result_slots: []u64,
-    memory_ptr: ?*Memory,
-    context_ptr: ?*anyopaque,
+    func_type: *const FuncType,
+    args_slice: []const Value,
+    mem: ?*Memory,
+    ctx: ?*anyopaque,
+    exit_slot: ?*?u32,
 ) Call {
-    assert(params.len <= max_results);
-    assert(results.len <= max_results);
-    assert(arg_slots.len == params.len);
-    assert(result_slots.len == results.len);
-
-    var call: Call = .{
-        .params = params,
-        .results = results,
-        .arg_slots = arg_slots,
-        .result_slots = result_slots,
-        .memory_ptr = memory_ptr,
-        .context_ptr = context_ptr,
+    assert(func_type.params.len <= max_results);
+    assert(func_type.results.len <= max_results);
+    assert(args_slice.len == func_type.params.len);
+    return .{
+        .func_type = func_type,
+        .arg_values = args_slice,
+        .mem = mem,
+        .ctx = ctx,
+        .exit_slot = exit_slot,
     };
-    for (0..params.len) |i| {
-        call.arg_buf[i] = call.arg(@intCast(i));
-    }
-    return call;
 }
 
 pub fn arg(self: *const Call, i: u32) Value {
-    assert(i < self.params.len);
-    return self.params[i].decode(self.arg_slots[i]);
+    assert(i < self.paramCount());
+    return self.arg_values[i];
 }
 
 pub fn args(self: *const Call) []const Value {
-    return self.arg_buf[0..self.params.len];
+    return self.arg_values;
 }
 
 pub fn paramCount(self: *const Call) u32 {
-    return @intCast(self.params.len);
+    return @intCast(self.func_type.params.len);
 }
 
 pub fn paramType(self: *const Call, i: u32) Valtype {
-    assert(i < self.params.len);
-    return self.params[i];
+    assert(i < self.paramCount());
+    return self.func_type.params[i];
 }
 
 pub fn resultCount(self: *const Call) u32 {
-    return @intCast(self.results.len);
+    return @intCast(self.func_type.results.len);
 }
 
 pub fn resultType(self: *const Call, i: u32) Valtype {
-    assert(i < self.results.len);
-    return self.results[i];
+    assert(i < self.resultCount());
+    return self.func_type.results[i];
 }
 
-/// Writes the encoded result straight to the interpreter's stack slot.
 pub fn setResult(self: *Call, i: u32, value: Value) void {
-    assert(i < self.results.len);
-    assert(value.valtype() == self.results[i]);
-    self.result_slots[i] = value.encode();
+    assert(i < self.resultCount());
+    assert(value.valtype() == self.resultType(i));
+    self.result_values[i] = value;
+    self.result_len = @max(self.result_len, @as(u8, @intCast(i + 1)));
+}
+
+pub fn results(self: *const Call) []const Value {
+    const count: usize = self.resultCount();
+    return self.result_values[0..count];
 }
 
 pub fn memory(self: *const Call) ?*Memory {
-    return self.memory_ptr;
+    return self.mem;
 }
 
 pub fn context(self: *const Call, comptime T: type) *T {
-    const raw = self.context_ptr orelse @panic("Call.context: no context bound");
-    const typed: *T = @ptrCast(@alignCast(raw));
-    return typed;
+    const raw = self.ctx orelse @panic("Call.context: no context bound");
+    return @ptrCast(@alignCast(raw));
 }
 
 pub fn requestExit(self: *Call, code: u32) void {
-    self.exit_code = code;
+    if (self.exit_slot) |slot| slot.* = code;
 }
 
-test "arg conversion follows the import signature" {
-    const params = [_]Valtype{ .i32, .i64, .f32, .f64, .funcref };
-    const results = [_]Valtype{ .i32, .funcref };
-    const arg_slots = [_]u64{
-        (Value{ .i32 = -5 }).encode(),
-        (Value{ .i64 = -9_000_000_000 }).encode(),
-        (Value{ .f32 = 1.5 }).encode(),
-        (Value{ .f64 = -2.25 }).encode(),
-        0, // null funcref
-    };
-    var result_slots = [_]u64{ 0, 0 };
+test "args and results follow the function type" {
+    const params = [_]Valtype{ .i32, .f64 };
+    const result_types = [_]Valtype{ .i64, .funcref };
+    const func_type: FuncType = .{ .params = &params, .results = &result_types };
+    const arg_list = [_]Value{ .{ .i32 = -5 }, .{ .f64 = 1.5 } };
 
-    var call: Call = .init(&params, &results, &arg_slots, &result_slots, null, null);
-
-    try testing.expectEqual(@as(u32, 5), call.paramCount());
+    var call: Call = .init(&func_type, &arg_list, null, null, null);
+    try testing.expectEqual(@as(u32, 2), call.paramCount());
     try testing.expectEqual(Valtype.i32, call.paramType(0));
-    try testing.expectEqual(Valtype.i64, call.paramType(1));
-    try testing.expectEqual(Valtype.f32, call.paramType(2));
-    try testing.expectEqual(Valtype.f64, call.paramType(3));
-    try testing.expectEqual(Valtype.funcref, call.paramType(4));
-
-    try testing.expectEqual(Valtype.i32, call.arg(0).valtype());
+    try testing.expectEqual(Valtype.f64, call.paramType(1));
     try testing.expectEqual(@as(i32, -5), call.arg(0).i32);
-    try testing.expectEqual(@as(i64, -9_000_000_000), call.arg(1).i64);
-    try testing.expectEqual(@as(f32, 1.5), call.arg(2).f32);
-    try testing.expectEqual(@as(f64, -2.25), call.arg(3).f64);
-    try testing.expectEqual(@as(?u32, null), call.arg(4).funcref);
-
-    const decoded = call.args();
-    try testing.expectEqual(@as(usize, 5), decoded.len);
-    try testing.expectEqual(@as(?u32, null), decoded[4].funcref);
-    try testing.expectEqual(arg_slots[3], decoded[3].encode());
+    try testing.expectEqual(@as(f64, 1.5), call.arg(1).f64);
+    try testing.expectEqual(@as(usize, 2), call.args().len);
+    try testing.expectEqual(@as(i32, -5), call.args()[0].i32);
 
     try testing.expectEqual(@as(u32, 2), call.resultCount());
-    try testing.expectEqual(Valtype.i32, call.resultType(0));
+    try testing.expectEqual(Valtype.i64, call.resultType(0));
     try testing.expectEqual(Valtype.funcref, call.resultType(1));
+    try testing.expectEqual(@as(u8, 0), call.result_len);
 
-    call.setResult(0, .{ .i32 = 42 });
-    call.setResult(1, .{ .funcref = 7 });
-    try testing.expectEqual(@as(u64, 42), result_slots[0]);
-    try testing.expectEqual(@as(u64, 8), result_slots[1]);
+    // Writing a later slot raises `result_len`; writing an earlier slot leaves it.
+    call.setResult(1, .{ .funcref = 3 });
+    try testing.expectEqual(@as(u8, 2), call.result_len);
+    call.setResult(0, .{ .i64 = -9 });
+    try testing.expectEqual(@as(u8, 2), call.result_len);
 
-    call.setResult(1, .{ .funcref = null });
-    try testing.expectEqual(@as(u64, 0), result_slots[1]);
+    const out = call.results();
+    try testing.expectEqual(@as(usize, 2), out.len);
+    try testing.expectEqual(@as(i64, -9), out[0].i64);
+    try testing.expectEqual(@as(?u32, 3), out[1].funcref);
 }
 
-test "funcref argument slot decodes to its function index" {
-    const params = [_]Valtype{.funcref};
-    const arg_slots = [_]u64{(Value{ .funcref = 0 }).encode()};
-    var no_results: [0]u64 = .{};
-
-    const call: Call = .init(&params, &.{}, &arg_slots, &no_results, null, null);
-    try testing.expectEqual(@as(?u32, 0), call.arg(0).funcref);
-    try testing.expectEqual(@as(?u32, 0), call.args()[0].funcref);
-}
-
-test "memory context and exit state" {
-    var storage: Memory = try .init(testing.allocator, 1, 1);
+test "memory context and exit slot" {
+    var storage: Memory = try .init(testing.allocator, 1, 2);
     defer storage.deinit();
-    var context_value: u32 = 77;
-    var result_slots = [_]u64{0};
-    const params: []const Valtype = &.{};
-    const results = [_]Valtype{.i32};
+    var host_state: u32 = 77;
+    var exit_code: ?u32 = null;
+    const params: [0]Valtype = .{};
+    const result_types: [0]Valtype = .{};
+    const func_type: FuncType = .{ .params = &params, .results = &result_types };
 
-    var call: Call = .init(
-        params,
-        &results,
-        &.{},
-        &result_slots,
-        &storage,
-        &context_value,
-    );
+    var call: Call = .init(&func_type, &.{}, &storage, &host_state, &exit_code);
     try testing.expectEqual(&storage, call.memory().?);
-    try testing.expectEqual(&context_value, call.context(u32));
-    try testing.expectEqual(@as(?u32, null), call.exit_code);
+    try testing.expectEqual(&host_state, call.context(u32));
+    try testing.expectEqual(@as(?u32, null), exit_code);
 
-    call.requestExit(3);
-    try testing.expectEqual(@as(?u32, 3), call.exit_code);
+    call.requestExit(42);
+    try testing.expectEqual(@as(?u32, 42), exit_code);
     call.requestExit(0);
-    try testing.expectEqual(@as(?u32, 0), call.exit_code);
+    try testing.expectEqual(@as(?u32, 0), exit_code);
+
+    var no_slot: Call = .init(&func_type, &.{}, null, null, null);
+    no_slot.requestExit(7);
+    try testing.expectEqual(@as(?*Memory, null), no_slot.memory());
 }
