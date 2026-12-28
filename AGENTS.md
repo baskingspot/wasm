@@ -41,7 +41,7 @@ Zig 0.17.1 is the minimum, matching `minimum_zig_version` in `build.zig.zon`, an
 - Commit messages are one line, `area: summary`, and every commit is signed. Do not rewrite pushed history.
 - Gate commands on their exit codes, and claim only what you ran.
 - Format with `ziglint fmt` and lint with `ziglint`. `just fmt` and `just lint` run both.
-- A dependency a user does not need is lazy. Call `b.lazyDependency`, and put every use that needs a value inside `if (dep) |d| { ... }`. The first configure pass returns null, and the build runner fetches the package after it. An unwrap outside that block panics, and it reads as a broken build script. A warm `zig-pkg` hides this, so check with `rm -rf zig-pkg .zig-cache && zig build test`.
+- A dependency a user does not need is lazy. Call `b.dependencyLazy`, and put every use that needs a value inside `if (dep) |d| { ... }`. The first configure pass returns null, and the build runner fetches the package after it. An unwrap outside that block panics, and it reads as a broken build script. A warm `zig-pkg` hides this, so check with `rm -rf zig-pkg .zig-cache && zig build test`.
 - Layering: `wasm` never imports `wasm-wasi`, and `wasm-wasi` imports `wasm`. The core does no I/O, reads no clock, and takes no allocator except at instantiation.
 - Fuel, memory cap, call depth, and table cap stay in from the start. A change that makes a trap non-deterministic is wrong.
 - `docs/slop/design.md` is the scope contract. Changing the cut list or the layering starts there.
