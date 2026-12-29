@@ -2986,6 +2986,7 @@ test "retained core teardown is allocation-free after instance deinit" {
     const allocations = failing.allocations;
     inst.deinit();
     module.deinit();
+    global.mutability = .constant;
 
     var consumer_wire: TestWasm = undefined;
     defer consumer_wire.deinit();
@@ -3019,6 +3020,7 @@ test "failed spawn teardown is allocation-free with a retained import" {
     );
     const allocations = failing.allocations;
     module.deinit();
+    global.mutability = .constant;
 
     const consumer_imports = [_]Import{.{ .module = "env", .name = "g", .global = &global }};
     var consumer_wire: TestWasm = undefined;
@@ -3415,7 +3417,7 @@ fn checkIndependentThreadSpawns(gpa: Allocator) !void {
     };
     var second_context = first_context;
     const first: Thread = try .spawn(.{}, IndependentSpawn.run, .{&first_context});
-    const second: Thread = .spawn(.{}, IndependentSpawn.run, .{&second_context}) catch |err| {
+    const second = Thread.spawn(.{}, IndependentSpawn.run, .{&second_context}) catch |err| {
         start.store(true, .release);
         first.join();
         return err;
