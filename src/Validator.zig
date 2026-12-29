@@ -97,7 +97,12 @@ const ErrCtx = struct {
     function: ?u32 = null,
 
     fn fail(self: ErrCtx, err: ValidateError, offset: u32, detail: []const u8) ValidateError {
-        if (self.diag) |d| d.* = .{ .offset = offset, .function = self.function, .detail = detail };
+        if (self.diag) |d| d.* = .{
+            .instance = null,
+            .offset = offset,
+            .function = self.function,
+            .detail = detail,
+        };
         return err;
     }
 };

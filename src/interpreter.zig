@@ -48,13 +48,21 @@ pub fn run(inst: *Instance) Trap!void {
         }
         const instr = &vfn.code[frame.pc];
         if (frame.inst.fuel_remaining == 0) {
-            inst.trap_info = .{ .function = frame.func, .offset = instr.offset };
+            inst.trap_info = .{
+                .instance = frame.inst.id,
+                .function = frame.func,
+                .offset = instr.offset,
+            };
             return error.FuelExhausted;
         }
         frame.inst.fuel_remaining -= 1;
         frame.pc += 1;
         execute(inst, frame, vfn, instr) catch |trap| {
-            inst.trap_info = .{ .function = frame.func, .offset = instr.offset };
+            inst.trap_info = .{
+                .instance = frame.inst.id,
+                .function = frame.func,
+                .offset = instr.offset,
+            };
             return trap;
         };
     }
@@ -215,7 +223,12 @@ fn tableOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
             const init = Funcref.fromHandle(pop(inst));
             const cap: u64 = @min(table.max_elements, owner.limits.max_table_elements);
             const next: u64 = @as(u64, table.size()) + delta;
-            const previous: i32 = if (next > cap) -1 else table.grow(delta);
+            const previous: i32 = if (delta == 0)
+                table.grow(0)
+            else if (next > cap)
+                -1
+            else
+                table.grow(delta);
             if (previous >= 0 and init != null) {
                 // `Table.grow` fills new entries with null; wasm fills them
                 // with the init operand instead.
@@ -381,7 +394,11 @@ fn memoryOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
                     Instance.max_memory_pages,
                 );
                 const next: u64 = @as(u64, memory.sizePages()) + delta;
-                if (next <= cap) previous = memory.grow(delta);
+                if (delta == 0) {
+                    previous = memory.grow(0);
+                } else if (next <= cap) {
+                    previous = memory.grow(delta);
+                }
             }
             pushI32(inst, @bitCast(previous));
         },

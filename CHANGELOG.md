@@ -17,3 +17,8 @@ All notable changes to wasm are recorded here. The format follows
 - `just wast` runs the WAST conformance suite over the vendored spec testsuite, and `just acceptance` runs Zig `wasm32-wasi` and `wasm32-freestanding` guests under `wasm` and `wasm-wasi` through `examples/run.zig` and compares them with native builds.
 - `just bench` runs the interpreter benchmarks through `baskingspot/testingx` v0.6.0 and emits benchfmt rows for `benchstat`, and `just fuzz` mutates seed modules through decode, validate, spawn, and call.
 - `just demo` runs the CLI showcase through `baskingspot/cli` v0.4.0 and is part of `just ci`: `examples/run.zig` is a `wasm-run` CLI where `wasm-run run` executes a WASI command module with `--dir` preopens and `--env` entries under `Limits`, and `wasm-run call` calls an exported function with an `env.log` host import, printed as `[guest] <bytes>`. The `testingx` and `cli` packages are lazy development dependencies that consumers do not fetch.
+
+### Fixed
+
+- `memory.grow(0)` and `table.grow(0)` return the shared object's current size when another instance grew it past the caller's cap.
+- `TrapInfo` and start-trap `Diagnostics` locate direct host and frame-entry failures. `Instance.id` attributes cross-instance traps without exposing pointers.

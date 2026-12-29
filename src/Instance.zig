@@ -9,6 +9,7 @@
 const std = @import("std");
 const atomic = std.atomic;
 const assert = std.debug.assert;
+const atomic = std.atomic;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
@@ -81,11 +82,13 @@ pub const CallError = Trap || error{
 };
 
 /// Host-function binding stored in the function index space. `type_index`
-/// names the module's declared `FuncType` for the import.
+/// names the module's declared `FuncType` for the import. `offset` names its
+/// declaration for a trap on a direct host call.
 pub const HostBinding = struct {
     function: HostFn,
     context: ?*anyopaque,
     type_index: u32,
+    offset: u32,
 };
 
 /// Import of a function exported by another instance. A `FuncRef` names the
@@ -110,6 +113,7 @@ pub const Resolved = union(enum) {
 
 pub const HostResolved = struct {
     core: *Core,
+    func_index: u32,
     binding: HostBinding,
     func_type: FuncType,
 };
@@ -120,6 +124,8 @@ pub const WasmResolved = struct {
     validated_index: u32,
     func_type: FuncType,
 };
+
+var next_instance_id: atomic.Value(u64) = .init(1);
 
 // Core graphs are confined to one host thread. Independent threads have
 // independent collector state, so unrelated instances never race here.
@@ -138,6 +144,12 @@ fn leaveExecution() void {
     if (execution_depth != 0 or !execution_dirty) return;
     execution_dirty = false;
     collectUnreachable();
+}
+
+fn freshInstanceId() u64 {
+    const id = next_instance_id.fetchAdd(1, .monotonic);
+    if (id == 0) @panic("wasm instance ID space exhausted");
+    return id;
 }
 
 fn registerCore(core: *Core) void {
@@ -278,6 +290,7 @@ fn coreReleaseOpaque(context: *anyopaque, external: bool) void {
 /// handles hold additional references. When the last reference drops,
 /// `destroy` frees every runtime resource and releases the compiled backing.
 pub const Core = struct {
+    id: u64,
     module: Module,
     gpa: Allocator,
     limits: Limits,
@@ -314,6 +327,7 @@ pub const Core = struct {
         funcrefs: []Funcref.Obj,
     ) Core {
         return .{
+            .id = freshInstanceId(),
             .module = module.retain(),
             .gpa = gpa,
             .limits = limits,
@@ -438,6 +452,7 @@ pub const Core = struct {
             switch (core.funcs[index]) {
                 .host => |binding| return .{ .host = .{
                     .core = core,
+                    .func_index = index,
                     .binding = binding,
                     .func_type = ftype,
                 } },
@@ -702,6 +717,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
             else => |spawn_trap| {
                 const info = inst.trap_info;
                 setDiagnostics(diagnostics, info.offset, info.function, @errorName(spawn_trap));
+                if (diagnostics) |diag| diag.instance = info.instance;
                 return spawn_trap;
             },
         };
@@ -771,6 +787,7 @@ pub fn callRef(self: *Instance, ref: FuncRef, args: []const Value) CallError!Res
     assert(self.sp == 0);
     assert(self.fp == 0);
     if (args.len > self.values.len or ftype.results.len > self.values.len) {
+        self.trap_info = trapInfoForResolved(resolved);
         return error.OperandStackExhausted;
     }
 
@@ -836,6 +853,12 @@ pub fn exitCode(self: *Instance) ?u32 {
 
 pub fn trap(self: *const Instance) TrapInfo {
     return self.trap_info;
+}
+
+/// Process-wide identity for attributing traps to this instance's module.
+/// IDs are never reused.
+pub fn id(self: *const Instance) u64 {
+    return self.core.id;
 }
 
 pub fn fuel(self: *const Instance) u64 {
@@ -958,16 +981,37 @@ pub fn invokeHostIn(
 fn callEntry(self: *Instance, resolved: Resolved, ftype: FuncType) CallError!Results {
     switch (resolved) {
         .host => |h| {
-            try self.invokeTopLevelHost(h);
+            self.invokeTopLevelHost(h) catch |err| {
+                self.trap_info = trapInfoForResolved(resolved);
+                return err;
+            };
             if (self.exit_code != null) return error.Exit;
         },
         .wasm => |w| {
-            try self.pushResolvedWasmFrame(w);
+            self.pushResolvedWasmFrame(w) catch |err| {
+                self.trap_info = trapInfoForResolved(resolved);
+                return err;
+            };
             try Interpreter.run(self);
             if (self.exit_code != null) return error.Exit;
         },
     }
     return self.collectResults(ftype.results);
+}
+
+fn trapInfoForResolved(resolved: Resolved) TrapInfo {
+    return switch (resolved) {
+        .host => |h| .{
+            .instance = h.core.id,
+            .function = h.func_index,
+            .offset = h.binding.offset,
+        },
+        .wasm => |w| .{
+            .instance = w.core.id,
+            .function = w.func_index,
+            .offset = w.core.module.validated.funcs[w.validated_index].body_offset,
+        },
+    };
 }
 
 fn invokeTopLevelHost(self: *Instance, resolved: HostResolved) Trap!void {
@@ -1068,6 +1112,7 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
                         .function = function,
                         .context = binding.context,
                         .type_index = type_index,
+                        .offset = entry.offset,
                     } };
                     func_i += 1;
                 }
@@ -1363,7 +1408,12 @@ fn setDiagnostics(
     detail: []const u8,
 ) void {
     const diag = diagnostics orelse return;
-    diag.* = .{ .offset = offset, .function = function, .detail = detail };
+    diag.* = .{
+        .instance = null,
+        .offset = offset,
+        .function = function,
+        .detail = detail,
+    };
 }
 
 fn importCount(raw: *const RawModule, kind: ExternalKind) u32 {
@@ -1688,7 +1738,14 @@ test "call errors: unknown export, not a function, arity and types" {
     try testing.expectEqual(@as(i32, -3), from_slice.single().i32);
     const from_tuple = try inst.call("id", .{.{ .i32 = 9 }});
     try testing.expectEqual(@as(i32, 9), from_tuple.single().i32);
-    _ = gpa;
+
+    var limited: Instance = try .spawn(gpa, &module, .{ .limits = .{ .max_values = 0 } });
+    defer limited.deinit();
+    try testing.expectError(error.OperandStackExhausted, limited.call("id", .{1}));
+    const info = limited.trap();
+    try testing.expectEqual(limited.id(), info.instance);
+    try testing.expectEqual(@as(u32, 0), info.function);
+    try testing.expectEqual(module.validated.funcs[0].body_offset, info.offset);
 }
 
 test "link errors: missing, duplicate, invalid, kind and type mismatch" {
@@ -1857,6 +1914,11 @@ test "host import binding and export accessors" {
 
 fn noopHost(view: *Call) Trap!void {
     _ = view;
+}
+
+fn failHost(view: *Call) Trap!void {
+    _ = view;
+    return error.HostTrap;
 }
 
 var dummy_global: Global = .init(.i32, .constant, .{ .i32 = 0 });
@@ -2354,11 +2416,12 @@ fn buildFailedStartGlobalSetter(gpa: Allocator, w: *TestWasm) !void {
 }
 
 /// Module exporting `f` of type () -> () with 40 i32 locals.
-fn buildLocalsFunc(gpa: Allocator, w: *TestWasm) !void {
+fn buildLocalsFunc(gpa: Allocator, w: *TestWasm, start: bool) !void {
     w.* = .init(gpa);
     w.typeSection(&.{"\x60\x00\x00"});
     w.funcSection(&.{0});
     w.exportSection(&.{.{ .name = "f", .kind = 0, .index = 0 }});
+    if (start) w.section(8, &.{0});
     const body = [_]u8{ 0x01, 40, 0x7f, 0x0b };
     w.codeSection(&.{&body});
 }
@@ -2392,7 +2455,10 @@ fn buildVoidImportCaller(
     imports.leb(0);
     w.section(2, imports.list.items);
     w.funcSection(&.{0});
-    w.exportSection(&.{.{ .name = "run", .kind = 0, .index = 1 }});
+    w.exportSection(&.{
+        .{ .name = field, .kind = 0, .index = 0 },
+        .{ .name = "run", .kind = 0, .index = 1 },
+    });
     const body = [_]u8{ 0, 0x10, 0, 0x0b };
     w.codeSection(&.{&body});
 }
@@ -2514,13 +2580,17 @@ test "cross-instance call enforces callee max_values" {
     const gpa = testing.allocator;
     var locals_wire: TestWasm = undefined;
     defer locals_wire.deinit();
-    try buildLocalsFunc(gpa, &locals_wire);
+    try buildLocalsFunc(gpa, &locals_wire, false);
     var module_b: Module = try .compile(gpa, locals_wire.list.items, .{});
     defer module_b.deinit();
     var b: Instance = try .spawn(gpa, &module_b, .{ .limits = .{ .max_values = 16 } });
     defer b.deinit();
 
     try testing.expectError(error.OperandStackExhausted, b.call("f", .{}));
+    const direct = b.trap();
+    try testing.expectEqual(b.id(), direct.instance);
+    try testing.expectEqual(@as(u32, 0), direct.function);
+    try testing.expectEqual(module_b.validated.funcs[0].body_offset, direct.offset);
 
     var caller_wire: TestWasm = undefined;
     defer caller_wire.deinit();
@@ -2535,7 +2605,36 @@ test "cross-instance call enforces callee max_values" {
     var a: Instance = try .spawn(gpa, &module_a, .{ .imports = &imports });
     defer a.deinit();
 
+    try testing.expectError(error.OperandStackExhausted, a.call("f", .{}));
+    const entered = a.trap();
+    try testing.expectEqual(b.id(), entered.instance);
+    try testing.expectEqual(@as(u32, 0), entered.function);
+    try testing.expectEqual(module_b.validated.funcs[0].body_offset, entered.offset);
+
     try testing.expectError(error.OperandStackExhausted, a.call("run", .{}));
+    const nested = a.trap();
+    try testing.expectEqual(a.id(), nested.instance);
+    try testing.expectEqual(@as(u32, 1), nested.function);
+    try testing.expectEqual(module_a.validated.funcs[0].code[0].offset, nested.offset);
+}
+
+test "start stack exhaustion identifies the function body" {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildLocalsFunc(gpa, &wire, true);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+
+    var diag: Diagnostics = .empty;
+    try testing.expectError(error.OperandStackExhausted, Instance.spawn(gpa, &module, .{
+        .limits = .{ .max_values = 16 },
+        .diagnostics = &diag,
+    }));
+    try testing.expect(diag.instance != null);
+    try testing.expect(diag.instance.? != 0);
+    try testing.expectEqual(@as(?u32, 0), diag.function);
+    try testing.expectEqual(module.validated.funcs[0].body_offset, diag.offset);
 }
 
 test "cross-instance call charges callee fuel" {
@@ -2549,6 +2648,7 @@ test "cross-instance call charges callee fuel" {
     defer b.deinit();
 
     try testing.expectError(error.FuelExhausted, b.call("spin", .{}));
+    try testing.expectEqual(b.id(), b.trap().instance);
 
     var b2: Instance = try .spawn(gpa, &module_b, .{ .limits = .{ .fuel = 5 } });
     defer b2.deinit();
@@ -2567,6 +2667,8 @@ test "cross-instance call charges callee fuel" {
 
     const before = a.fuel();
     try testing.expectError(error.FuelExhausted, a.call("run", .{}));
+    try testing.expectEqual(b2.id(), a.trap().instance);
+    try testing.expectEqual(@as(u32, 0), a.trap().function);
     try testing.expectEqual(@as(u64, 0), b2.fuel());
     try testing.expect(a.fuel() < before);
 }
@@ -2590,6 +2692,10 @@ test "imported memory and table growth respect importing limits" {
 
     try testing.expectEqual(@as(i32, -1), (try mi.call("grow", .{1})).single().i32);
     try testing.expectEqual(@as(u32, 1), host_memory.sizePages());
+    try testing.expectEqual(@as(i32, 1), host_memory.grow(1));
+    try testing.expectEqual(@as(i32, 2), (try mi.call("grow", .{0})).single().i32);
+    try testing.expectEqual(@as(i32, -1), (try mi.call("grow", .{1})).single().i32);
+    try testing.expectEqual(@as(u32, 2), host_memory.sizePages());
     try testing.expectError(
         error.MemoryLimitExceeded,
         Instance.spawn(gpa, &module_m, .{
@@ -2615,6 +2721,10 @@ test "imported memory and table growth respect importing limits" {
 
     try testing.expectEqual(@as(i32, -1), (try ti.call("grow", .{1})).single().i32);
     try testing.expectEqual(@as(u32, 1), table.size());
+    try testing.expectEqual(@as(i32, 1), table.grow(1));
+    try testing.expectEqual(@as(i32, 2), (try ti.call("grow", .{0})).single().i32);
+    try testing.expectEqual(@as(i32, -1), (try ti.call("grow", .{1})).single().i32);
+    try testing.expectEqual(@as(u32, 2), table.size());
     try testing.expectError(
         error.TableLimitExceeded,
         Instance.spawn(gpa, &module_t, .{
@@ -2635,6 +2745,56 @@ test "host that leaves results unwritten traps with HostTrap" {
     var inst: Instance = try .spawn(gpa, &module, .{ .imports = &imports });
     defer inst.deinit();
     try testing.expectError(error.HostTrap, inst.call("run", .{}));
+}
+
+test "direct host traps and start diagnostics identify the import" {
+    const gpa = testing.allocator;
+    const void_type: FuncType = .{ .params = &.{}, .results = &.{} };
+    const raw_types = [_]FuncType{void_type};
+    const func_types = [_]FuncType{ void_type, void_type };
+    const import_entries = [_]ImportEntry{
+        .{ .module = "env", .name = "first", .desc = .{ .func = 0 }, .offset = 11 },
+        .{ .module = "env", .name = "boom", .desc = .{ .func = 0 }, .offset = 22 },
+    };
+    const export_entries = [_]ExportEntry{.{
+        .name = "boom",
+        .kind = .func,
+        .index = 1,
+        .offset = 0,
+    }};
+    const bindings = [_]Import{
+        .{ .module = "env", .name = "first", .func = &noopHost },
+        .{ .module = "env", .name = "boom", .func = &failHost },
+    };
+
+    var raw = emptyRaw();
+    raw.types = &raw_types;
+    raw.imports = &import_entries;
+    raw.exports = &export_entries;
+    raw.import_func_count = 2;
+    var call_module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    defer call_module.deinit();
+    var inst: Instance = try .spawn(gpa, &call_module, .{ .imports = &bindings });
+    defer inst.deinit();
+
+    try testing.expectError(error.HostTrap, inst.call("boom", .{}));
+    const info = inst.trap();
+    try testing.expectEqual(inst.id(), info.instance);
+    try testing.expectEqual(@as(u32, 1), info.function);
+    try testing.expectEqual(@as(u32, 22), info.offset);
+
+    raw.start = 1;
+    var start_module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    defer start_module.deinit();
+    var diag: Diagnostics = .empty;
+    try testing.expectError(error.HostTrap, Instance.spawn(gpa, &start_module, .{
+        .imports = &bindings,
+        .diagnostics = &diag,
+    }));
+    try testing.expect(diag.instance != null);
+    try testing.expect(diag.instance.? != 0);
+    try testing.expectEqual(@as(?u32, 1), diag.function);
+    try testing.expectEqual(@as(u32, 22), diag.offset);
 }
 
 /// Module exporting `r`, which recursively calls itself.

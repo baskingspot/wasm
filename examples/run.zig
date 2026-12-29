@@ -278,10 +278,11 @@ fn reportSpawnError(
 ) !void {
     if (isTrap(err)) {
         const info: wasm.TrapInfo = .{
+            .instance = diag.instance orelse 0,
             .function = diag.function orelse 0,
             .offset = diag.offset,
         };
-        try printTrap(ctx.stderr, module, err, info);
+        try printTrap(ctx.stderr, module, null, err, info);
         return;
     }
     try ctx.stderr.print("{s}: spawn error: {s}", .{ ctx.prog, @errorName(err) });
@@ -296,17 +297,20 @@ fn reportSpawnError(
 fn printTrap(
     stderr: *Io.Writer,
     module: *const wasm.Module,
+    module_instance: ?u64,
     err: anyerror,
     info: wasm.TrapInfo,
 ) !void {
-    if (module.functionName(info.function)) |name| {
-        try stderr.print("trap: {s} (function {d} ({s}), offset {d})\n", .{
-            @errorName(err), info.function, name, info.offset,
-        });
-        return;
+    if (module_instance != null and module_instance.? == info.instance) {
+        if (module.functionName(info.function)) |name| {
+            try stderr.print("trap: {s} (function {d} ({s}), offset {d})\n", .{
+                @errorName(err), info.function, name, info.offset,
+            });
+            return;
+        }
     }
-    try stderr.print("trap: {s} (function {d}, offset {d})\n", .{
-        @errorName(err), info.function, info.offset,
+    try stderr.print("trap: {s} (instance {d}, function {d}, offset {d})\n", .{
+        @errorName(err), info.instance, info.function, info.offset,
     });
 }
 
@@ -316,7 +320,7 @@ fn reportTrap(
     inst: *const wasm.Instance,
     err: anyerror,
 ) !void {
-    try printTrap(ctx.stderr, module, err, inst.trap());
+    try printTrap(ctx.stderr, module, inst.id(), err, inst.trap());
 }
 
 fn runModule(ctx: *Ctx, opts: *const Options) !u8 {

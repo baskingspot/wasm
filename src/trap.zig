@@ -19,17 +19,20 @@ pub const Trap = error{
     HostTrap,
 };
 
-/// `function` is the instance function index space; `offset` is the absolute
-/// byte offset in the module bytes of the trapping instruction.
+/// `instance` identifies the instance whose module contains `function` and
+/// `offset`. Zero means no trap was recorded. `function` is that instance's
+/// function index space. `offset` is the absolute module byte offset.
 pub const TrapInfo = struct {
+    instance: u64,
     function: u32,
     offset: u32,
 
-    pub const zero: TrapInfo = .{ .function = 0, .offset = 0 };
+    pub const zero: TrapInfo = .{ .instance = 0, .function = 0, .offset = 0 };
 };
 
 test "trap info defaults and trap membership" {
     const info: TrapInfo = .zero;
+    try testing.expectEqual(@as(u64, 0), info.instance);
     try testing.expectEqual(@as(u32, 0), info.function);
     try testing.expectEqual(@as(u32, 0), info.offset);
 
