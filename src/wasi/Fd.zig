@@ -176,13 +176,13 @@ pub fn close(self: *Fd, io: ?Io) void {
 }
 
 test "read-only and write-only preopens split rights" {
-    const reader: Fd = .preopen(0, .{ .read = true });
+    const reader: Fd = .preopen(0, .{ .read = true, .write = false });
     try testing.expect(reader.hasRight(abi.RIGHTS_FD_READ));
     try testing.expect(reader.hasRight(abi.RIGHTS_PATH_OPEN));
     try testing.expect(!reader.hasRight(abi.RIGHTS_FD_WRITE));
     try testing.expect(!reader.hasRight(abi.RIGHTS_PATH_CREATE_FILE));
 
-    const writer: Fd = .preopen(1, .{ .write = true });
+    const writer: Fd = .preopen(1, .{ .read = false, .write = true });
     try testing.expect(writer.hasRight(abi.RIGHTS_FD_WRITE));
     try testing.expect(writer.hasRight(abi.RIGHTS_PATH_UNLINK_FILE));
     try testing.expect(!writer.hasRight(abi.RIGHTS_FD_READ));
@@ -191,7 +191,7 @@ test "read-only and write-only preopens split rights" {
     try testing.expect(both.hasRight(abi.RIGHTS_FD_READ));
     try testing.expect(both.hasRight(abi.RIGHTS_FD_WRITE));
     try testing.expectEqual(Fd.rightsFor(.{ .read = true, .write = true }), both.inheriting);
-    try testing.expectEqual(@as(u64, 0), Fd.rightsFor(.{}));
+    try testing.expectEqual(@as(u64, 0), Fd.rightsFor(.empty));
 }
 
 test "filetype and fdstat reflect the descriptor kind" {
@@ -207,7 +207,7 @@ test "filetype and fdstat reflect the descriptor kind" {
     try testing.expect(output.hasRight(abi.RIGHTS_FD_WRITE));
     try testing.expect(!output.hasRight(abi.RIGHTS_FD_READ));
 
-    const dir: Fd = .preopen(3, .{ .read = true });
+    const dir: Fd = .preopen(3, .{ .read = true, .write = false });
     try testing.expectEqual(abi.FILETYPE_DIRECTORY, dir.filetype());
     try testing.expect(dir.isPreopen());
     try testing.expectEqual(abi.FILETYPE_DIRECTORY, dir.fdstat().filetype);
@@ -221,7 +221,7 @@ test "stdio resolves host streams and closes without an io" {
     try testing.expectEqual(Io.File.stdout().handle, Fd.standard(.stdout).hostFile().?.handle);
     try testing.expectEqual(Io.File.stderr().handle, Fd.standard(.stderr).hostFile().?.handle);
 
-    const dir: Fd = .preopen(0, .{ .read = true });
+    const dir: Fd = .preopen(0, .{ .read = true, .write = false });
     try testing.expect(dir.hostFile() == null);
 
     var closeable: Fd = .standard(.stdout);
