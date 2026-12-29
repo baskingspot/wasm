@@ -235,7 +235,7 @@ test "imports reports module, name, and descriptor" {
 
 test "compile reports decode errors and diagnostics without leaking" {
     const gpa = testing.allocator;
-    var diag: values.Diagnostics = .{};
+    var diag: values.Diagnostics = .empty;
     const bad = "\x00asx\x01\x00\x00\x00";
     try testing.expectError(
         error.BadMagic,
@@ -259,7 +259,7 @@ test "compile reports validation errors without leaking" {
     try appendLebU32(gpa, &exports, 0);
     try appendSection(gpa, &wire, 7, exports.items);
 
-    var diag: values.Diagnostics = .{};
+    var diag: values.Diagnostics = .empty;
     try testing.expectError(
         error.UnknownFunc,
         Module.compile(gpa, wire.items, .{ .diagnostics = &diag }),

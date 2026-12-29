@@ -289,18 +289,51 @@ pub const Core = struct {
     elem_dropped: []bool,
     /// Provider Cores retained for imported tables/globals/memories and
     /// wasm-function bindings. Released in `destroy` after own resources.
-    retained_imports: std.ArrayList(*Core) = .empty,
-    refs: u32 = 1,
+    retained_imports: std.ArrayList(*Core),
+    refs: u32,
     /// References rooted outside the Core graph: the Instance and host-owned
     /// tables/globals. A Core with `external_refs == 0` is only reachable
     /// through internal edges and may be collected when in a cycle.
-    external_refs: u32 = 1,
-    destroying: bool = false,
-    gc_prev: ?*Core = null,
-    gc_next: ?*Core = null,
-    gc_mark: bool = false,
-    gc_queue_next: ?*Core = null,
-    gc_collecting: bool = false,
+    external_refs: u32,
+    destroying: bool,
+    gc_prev: ?*Core,
+    gc_next: ?*Core,
+    gc_mark: bool,
+    gc_queue_next: ?*Core,
+    gc_collecting: bool,
+
+    pub fn init(
+        module: *const Module,
+        gpa: Allocator,
+        limits: Limits,
+        tables: []*Table,
+        globals: []*Global,
+        funcs: []FuncEntry,
+        funcrefs: []Funcref.Obj,
+    ) Core {
+        return .{
+            .module = module.retain(),
+            .gpa = gpa,
+            .limits = limits,
+            .fuel_remaining = limits.fuel,
+            .memory_ptr = null,
+            .tables = tables,
+            .globals = globals,
+            .funcs = funcs,
+            .funcrefs = funcrefs,
+            .data_dropped = &.{},
+            .elem_dropped = &.{},
+            .retained_imports = .empty,
+            .refs = 1,
+            .external_refs = 1,
+            .destroying = false,
+            .gc_prev = null,
+            .gc_next = null,
+            .gc_mark = false,
+            .gc_queue_next = null,
+            .gc_collecting = false,
+        };
+    }
 
     pub fn retainRef(self: *Core) void {
         if (self.destroying) return;
@@ -594,22 +627,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 
     const core = try gpa.create(Core);
     state.core = core;
-    core.* = .{
-        .module = module.retain(),
-        .gpa = gpa,
-        .limits = limits,
-        .fuel_remaining = limits.fuel,
-        .memory_ptr = null,
-        .tables = tables,
-        .globals = globals,
-        .funcs = funcs,
-        .funcrefs = funcrefs,
-        .data_dropped = &.{},
-        .elem_dropped = &.{},
-        .retained_imports = .empty,
-        .refs = 1,
-        .external_refs = 1,
-    };
+    core.* = .init(module, gpa, limits, tables, globals, funcs, funcrefs);
     for (funcrefs, 0..) |*slot, i| {
         slot.* = .{
             .instance = @ptrCast(core),
@@ -632,7 +650,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .sp = 0,
         .frames = &.{},
         .fp = 0,
-        .trap_info = .{},
+        .trap_info = .zero,
         .exit_code = null,
         .core = core,
         .funcrefs = funcrefs,
@@ -724,14 +742,14 @@ pub fn call(self: *Instance, name: []const u8, args: anytype) CallError!Results 
 }
 
 pub fn callValues(self: *Instance, name: []const u8, args: []const Value) CallError!Results {
-    self.trap_info = .{};
+    self.trap_info = .zero;
     const entry = self.findExport(name) orelse return error.UnknownExport;
     if (entry.kind != .func) return error.ExportNotFunction;
     return self.callFunc(entry.index, args);
 }
 
 pub fn callFunc(self: *Instance, func_index: u32, args: []const Value) CallError!Results {
-    self.trap_info = .{};
+    self.trap_info = .zero;
     self.exit_code = null;
 
     const validated = &self.module.validated;
@@ -992,7 +1010,7 @@ fn decodeArgs(
 }
 
 fn collectResults(self: *Instance, result_types: []const Valtype) Results {
-    var results: Results = .{ .len = @intCast(result_types.len) };
+    var results: Results = .{ .len = @intCast(result_types.len), .buf = undefined };
     for (result_types, 0..) |valtype, i| {
         if (valtype == .funcref) {
             self.result_handles[i] = self.values[i];
@@ -1499,17 +1517,31 @@ fn toValue(arg: anytype) Value {
 /// Test-only helper: builds a `Module` literal around hand-written raw and
 /// validated views so instance and interpreter tests need no wasm bytes.
 pub const TestHarness = struct {
-    raw: RawModule = emptyRaw(),
-    funcs: []const ValidatedFn = &.{},
-    globals: []const Validated.ValidatedGlobal = &.{},
-    elem_offsets: []const ?[]const ConstOp = &.{},
-    data_offsets: []const ?[]const ConstOp = &.{},
-    elem_inits: []const []const ElemExpr = &.{},
-    func_types: []const FuncType = &.{},
-    global_types: []const GlobalType = &.{},
-    table_types: []const TableType = &.{},
-    memory_types: []const MemoryType = &.{},
-    elem_types: []const Valtype = &.{},
+    raw: RawModule,
+    funcs: []const ValidatedFn,
+    globals: []const Validated.ValidatedGlobal,
+    elem_offsets: []const ?[]const ConstOp,
+    data_offsets: []const ?[]const ConstOp,
+    elem_inits: []const []const ElemExpr,
+    func_types: []const FuncType,
+    global_types: []const GlobalType,
+    table_types: []const TableType,
+    memory_types: []const MemoryType,
+    elem_types: []const Valtype,
+
+    pub const empty: TestHarness = .{
+        .raw = emptyRaw(),
+        .funcs = &.{},
+        .globals = &.{},
+        .elem_offsets = &.{},
+        .data_offsets = &.{},
+        .elem_inits = &.{},
+        .func_types = &.{},
+        .global_types = &.{},
+        .table_types = &.{},
+        .memory_types = &.{},
+        .elem_types = &.{},
+    };
 
     pub fn module(self: TestHarness) Module {
         const raw = self.raw;
@@ -1554,7 +1586,7 @@ fn emptyRaw() RawModule {
         .data = &.{},
         .data_count = null,
         .import_func_count = 0,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
 }
 
@@ -1588,32 +1620,32 @@ const end_instr: Instr.Instr = .{ .op = .end, .offset = 0, .imm = .none };
 
 test "spawn runs a minimal exported function and returns results" {
     const code = [_]Instr.Instr{ const_i32, end_instr };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{i32_type},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{
-                .name = "answer",
-                .kind = .func,
-                .index = 0,
-                .offset = 0,
-            }},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .{},
-        },
-        .funcs = &.{testFn(&code, 0, 1)},
-        .func_types = &.{i32_type},
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{i32_type},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{
+            .name = "answer",
+            .kind = .func,
+            .index = 0,
+            .offset = 0,
+        }},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &.{testFn(&code, 0, 1)};
+    harness.func_types = &.{i32_type};
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1637,30 +1669,30 @@ test "call errors: unknown export, not a function, arity and types" {
         withImm(.local_get, .{ .idx = 0 }),
         end_instr,
     };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{identity_i32},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{
-                .{ .name = "id", .kind = .func, .index = 0, .offset = 0 },
-                .{ .name = "mem", .kind = .memory, .index = 0, .offset = 0 },
-            },
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .{},
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{identity_i32},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{
+            .{ .name = "id", .kind = .func, .index = 0, .offset = 0 },
+            .{ .name = "mem", .kind = .memory, .index = 0, .offset = 0 },
         },
-        .funcs = &.{testFn(&code, 1, 1)},
-        .func_types = &.{identity_i32},
-    }).module();
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &.{testFn(&code, 1, 1)};
+    harness.func_types = &.{identity_i32};
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1706,17 +1738,15 @@ test "link errors: missing, duplicate, invalid, kind and type mismatch" {
         .data = &.{},
         .data_count = null,
         .import_func_count = 1,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
     const func_types = [_]FuncType{ void_type, void_type };
-    var harness: TestHarness = .{
-        .raw = raw,
-        .funcs = &.{},
-        .func_types = &func_types,
-    };
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
     var module = harness.module();
 
-    var diag: Diagnostics = .{};
+    var diag: Diagnostics = .empty;
     try testing.expectError(
         error.UnknownImport,
         Instance.spawn(gpa, &module, .{ .diagnostics = &diag }),
@@ -1794,10 +1824,13 @@ test "link errors: import type mismatch when the host signature exceeds max_resu
         .data = &.{},
         .data_count = null,
         .import_func_count = 1,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
     const func_types = [_]FuncType{wide_type};
-    var module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
+    var module = harness.module();
     const bindings = [_]Import{.{ .module = "env", .name = "wide", .func = &noopHost }};
     try testing.expectError(
         error.ImportTypeMismatch,
@@ -1828,10 +1861,13 @@ test "host import binding and export accessors" {
         .data = &.{},
         .data_count = null,
         .import_func_count = 1,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
     const func_types = [_]FuncType{void_type};
-    var module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
+    var module = harness.module();
 
     const bindings = [_]Import{.{ .module = "env", .name = "log", .func = &noopHost }};
     var inst: Instance = try .spawn(gpa, &module, .{ .imports = &bindings });
