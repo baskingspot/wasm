@@ -26,7 +26,10 @@ pub const Table = @This();
 pub const Error = error{TableOutOfBounds};
 
 entries: []u64,
+/// Operational growth cap after applying the creating instance's Limits.
 max_elements: u32,
+/// Declared maximum used for import type matching, or null when unbounded.
+declared_max: ?u32,
 /// Creating Core for instance-defined tables; null for host-created tables and
 /// preserved as-is when imported.
 owner: ?*anyopaque = null,
@@ -48,6 +51,7 @@ pub fn init(gpa: Allocator, initial_size: u32, max_elements: u32) error{OutOfMem
     return .{
         .entries = entries,
         .max_elements = max_elements,
+        .declared_max = max_elements,
         .owner = null,
         .gpa = gpa,
     };

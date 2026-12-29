@@ -15,7 +15,10 @@ pub const page_size: u32 = 64 * 1024;
 
 bytes: []u8,
 pages: u32,
+/// Operational growth cap after applying the creating instance's Limits.
 max_pages: u32,
+/// Declared maximum used for import type matching, or null when unbounded.
+declared_max: ?u32,
 /// Creating Core for instance-defined memories; null for host-created
 /// memories and preserved as-is when imported.
 owner: ?*anyopaque = null,
@@ -39,6 +42,7 @@ pub fn init(gpa: Allocator, pages: u32, max_pages: u32) error{OutOfMemory}!Memor
         .bytes = bytes,
         .pages = pages,
         .max_pages = max_pages,
+        .declared_max = max_pages,
         .owner = null,
         .gpa = gpa,
     };

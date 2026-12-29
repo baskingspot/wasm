@@ -667,7 +667,10 @@ Global = struct { valtype: Valtype, mutability: Mutability, slot: u64, owner: ?*
 
 `Memory` starts at `pages` and grows only through `grow`: `new = pages + delta`
 checked against `max_pages`, realloc via `gpa`, zero new pages; allocation
-failure returns -1 and leaves memory intact. Bounds checks use `u64` math
+failure returns -1 and leaves memory intact. `max_pages` is the operational
+cap after applying Limits. `declared_max` preserves the module's declared
+maximum for import matching. Host-created memory uses its init maximum for
+both fields. Bounds checks use `u64` math
 before slicing. Slices returned by `read`/`write` are invalidated by a later
 `grow` (documented). `read`/`write` return the same `MemoryOutOfBounds` name as
 the trap. `owner` is the creating `Core` for instance-defined memory, null for
@@ -679,7 +682,9 @@ and the 2.0 maximum (see runtime growth caps).
 
 `Table.entries` are `[]u64` `Funcref` handles: zero is null, non-zero entries
 are owned or relative handles (a shared table normally holds owned handles, so
-any instance can `call_indirect` through it). `owner` is the creating `Core`
+any instance can `call_indirect` through it). `max_elements` is the operational
+growth cap. `declared_max` preserves the declared import maximum independently.
+`owner` is the creating `Core`
 for instance-defined tables, is preserved when a table is imported, and is
 null for host-created tables. `tracks(handle)` is true when `handle` is an
 owned handle (relative/null handles never track) whose owning Core differs

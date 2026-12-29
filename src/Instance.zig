@@ -1153,6 +1153,7 @@ fn initDefinedMemory(
         self.gpa.destroy(owned);
         return err;
     };
+    owned.declared_max = declared.max;
     owned.owner = @ptrCast(self.core);
     self.memory_ptr = owned;
 }
@@ -1179,6 +1180,7 @@ fn initDefinedTables(
             self.gpa.destroy(table);
             return err;
         };
+        table.declared_max = table_type.limits.max;
         table.owner = @ptrCast(self.core);
         self.tables[start + i] = table;
         built += 1;
@@ -1331,7 +1333,8 @@ fn findBinding(
 fn tableSatisfies(declared: TableType, table: *const Table) bool {
     if (table.size() < declared.limits.min) return false;
     if (declared.limits.max) |max| {
-        if (table.max_elements > max) return false;
+        const actual_max = table.declared_max orelse return false;
+        if (actual_max > max) return false;
     }
     return true;
 }
@@ -1339,7 +1342,8 @@ fn tableSatisfies(declared: TableType, table: *const Table) bool {
 fn memorySatisfies(declared: MemoryType, provided: *const Memory) bool {
     if (provided.sizePages() < declared.limits.min) return false;
     if (declared.limits.max) |max| {
-        if (provided.max_pages > max) return false;
+        const actual_max = provided.declared_max orelse return false;
+        if (actual_max > max) return false;
     }
     return true;
 }
@@ -3213,6 +3217,119 @@ test "storing a returned funcref in a host global retains its owner" {
 
     try testing.expectEqual(@as(?*Core, null), live_cores);
     try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+fn buildBoundedMemoryProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    const memory_sec = [_]u8{ 0x01, 0x01, 0x01, 0x04 };
+    w.section(5, &memory_sec);
+    w.exportSection(&.{.{ .name = "mem", .kind = 2, .index = 0 }});
+}
+
+fn buildBoundedTableProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    const table_sec = [_]u8{ 0x01, 0x70, 0x01, 0x01, 0x04 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{.{ .name = "tab", .kind = 1, .index = 0 }});
+}
+
+fn buildMemoryMaxConsumer(gpa: Allocator, w: *TestWasm, max: u32) !void {
+    w.* = .init(gpa);
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("mem");
+    imports.byte(0x02);
+    imports.byte(0x01);
+    imports.leb(1);
+    imports.leb(max);
+    w.section(2, imports.list.items);
+}
+
+fn buildTableMaxConsumer(gpa: Allocator, w: *TestWasm, max: u32) !void {
+    w.* = .init(gpa);
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("tab");
+    imports.byte(0x01);
+    imports.byte(0x70);
+    imports.byte(0x01);
+    imports.leb(1);
+    imports.leb(max);
+    w.section(2, imports.list.items);
+}
+
+test "memory import matching uses declared maximum instead of operational cap" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildBoundedMemoryProvider(gpa, &provider_wire);
+    var provider_module: Module = try .compile(gpa, provider_wire.list.items, .{});
+    defer provider_module.deinit();
+    var provider: Instance = try .spawn(gpa, &provider_module, .{
+        .limits = .{ .max_pages = 1 },
+    });
+    defer provider.deinit();
+    const provided = provider.exportMemory("mem").?;
+    try testing.expectEqual(@as(u32, 1), provided.max_pages);
+    try testing.expectEqual(@as(?u32, 4), provided.declared_max);
+    const imports = [_]Import{.{ .module = "env", .name = "mem", .memory = provided }};
+
+    var reject_wire: TestWasm = undefined;
+    defer reject_wire.deinit();
+    try buildMemoryMaxConsumer(gpa, &reject_wire, 2);
+    var reject_module: Module = try .compile(gpa, reject_wire.list.items, .{});
+    defer reject_module.deinit();
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &reject_module, .{ .imports = &imports }),
+    );
+
+    var accept_wire: TestWasm = undefined;
+    defer accept_wire.deinit();
+    try buildMemoryMaxConsumer(gpa, &accept_wire, 4);
+    var accept_module: Module = try .compile(gpa, accept_wire.list.items, .{});
+    defer accept_module.deinit();
+    var accepted: Instance = try .spawn(gpa, &accept_module, .{ .imports = &imports });
+    accepted.deinit();
+}
+
+test "table import matching uses declared maximum instead of operational cap" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildBoundedTableProvider(gpa, &provider_wire);
+    var provider_module: Module = try .compile(gpa, provider_wire.list.items, .{});
+    defer provider_module.deinit();
+    var provider: Instance = try .spawn(gpa, &provider_module, .{
+        .limits = .{ .max_table_elements = 1 },
+    });
+    defer provider.deinit();
+    const provided = provider.exportTable("tab").?;
+    try testing.expectEqual(@as(u32, 1), provided.max_elements);
+    try testing.expectEqual(@as(?u32, 4), provided.declared_max);
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = provided }};
+
+    var reject_wire: TestWasm = undefined;
+    defer reject_wire.deinit();
+    try buildTableMaxConsumer(gpa, &reject_wire, 2);
+    var reject_module: Module = try .compile(gpa, reject_wire.list.items, .{});
+    defer reject_module.deinit();
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &reject_module, .{ .imports = &imports }),
+    );
+
+    var accept_wire: TestWasm = undefined;
+    defer accept_wire.deinit();
+    try buildTableMaxConsumer(gpa, &accept_wire, 4);
+    var accept_module: Module = try .compile(gpa, accept_wire.list.items, .{});
+    defer accept_module.deinit();
+    var accepted: Instance = try .spawn(gpa, &accept_module, .{ .imports = &imports });
+    accepted.deinit();
 }
 
 const IndependentSpawn = struct {
