@@ -54,6 +54,7 @@ pub const ValidateError = error{
     UnknownElemSegment,
     ImmutableGlobal,
     BadAlignment,
+    BadMemArg,
     BadBlockType,
     BadConstExpr,
     ConstantOutOfRange,
@@ -1740,18 +1741,16 @@ const FnValidator = struct {
     }
 
     fn decodeMemArg(self: *FnValidator) ValidateError!MemArg {
-        var alignment = try self.cursor.u32Leb();
-        var mem_idx: u32 = 0;
-        if ((alignment & 0x40) != 0) {
-            mem_idx = try self.cursor.u32Leb();
-            alignment &= ~@as(u32, 0x40);
-        }
-        const offset = try self.cursor.u32Leb();
-        if (mem_idx != 0) return self.ec.fail(
-            error.BadMemoryIndex,
+        // Core 2.0 memarg has no multi-memory flag: the first u32 is the
+        // alignment. Flags 0x40..0x7F fail the natural-alignment check; 0x80
+        // and up are malformed memop flags, as wasm-tools wasm2 reports.
+        const alignment = try self.cursor.u32Leb();
+        if (alignment >= 0x80) return self.ec.fail(
+            error.BadMemArg,
             self.cur_offset,
-            "only memory 0 is supported",
+            "reserved memarg flags",
         );
+        const offset = try self.cursor.u32Leb();
         return .{ .offset = offset, .alignment = alignment };
     }
 
@@ -1775,16 +1774,26 @@ const FnValidator = struct {
         try self.emit(spec.op, off, .{ .memarg = ma });
     }
 
+    /// memory.size and memory.grow take a single reserved zero byte in Core
+    /// 2.0, not a u32 LEB index. An overlong zero (80 00) is not zero.
+    fn reservedZeroByte(self: *FnValidator, off: u32) ValidateError!void {
+        if (try self.cursor.byte() != 0) return self.ec.fail(
+            error.BadMemoryIndex,
+            off,
+            "zero byte expected",
+        );
+    }
+
     fn memorySize(self: *FnValidator, off: u32) ValidateError!void {
-        const idx = try self.cursor.u32Leb();
-        _ = try self.outer.memoryAt(idx, self.ec, off);
+        try self.reservedZeroByte(off);
+        _ = try self.outer.memoryAt(0, self.ec, off);
         try self.pushVal(.i32);
         try self.emit(.memory_size, off, .none);
     }
 
     fn memoryGrow(self: *FnValidator, off: u32) ValidateError!void {
-        const idx = try self.cursor.u32Leb();
-        _ = try self.outer.memoryAt(idx, self.ec, off);
+        try self.reservedZeroByte(off);
+        _ = try self.outer.memoryAt(0, self.ec, off);
         try self.popExpectType(.i32);
         try self.pushVal(.i32);
         try self.emit(.memory_grow, off, .none);
@@ -1879,11 +1888,11 @@ const FnValidator = struct {
 
     fn memoryInit(self: *FnValidator, off: u32) ValidateError!void {
         const data_idx = try self.cursor.u32Leb();
-        const mem_idx = try self.cursor.u32Leb();
-        _ = try self.outer.memoryAt(mem_idx, self.ec, off);
+        try self.reservedZeroByte(off);
+        _ = try self.outer.memoryAt(0, self.ec, off);
         try self.outer.requireData(data_idx, self.ec, off);
         try self.pop3i32();
-        try self.emit(.memory_init, off, .{ .misc = .{ .a = data_idx, .b = mem_idx } });
+        try self.emit(.memory_init, off, .{ .misc = .{ .a = data_idx, .b = 0 } });
     }
 
     fn dataDrop(self: *FnValidator, off: u32) ValidateError!void {
@@ -1893,19 +1902,18 @@ const FnValidator = struct {
     }
 
     fn memoryCopy(self: *FnValidator, off: u32) ValidateError!void {
-        const dst = try self.cursor.u32Leb();
-        const src = try self.cursor.u32Leb();
-        _ = try self.outer.memoryAt(dst, self.ec, off);
-        _ = try self.outer.memoryAt(src, self.ec, off);
+        try self.reservedZeroByte(off);
+        try self.reservedZeroByte(off);
+        _ = try self.outer.memoryAt(0, self.ec, off);
         try self.pop3i32();
-        try self.emit(.memory_copy, off, .{ .misc = .{ .a = dst, .b = src } });
+        try self.emit(.memory_copy, off, .{ .misc = .{ .a = 0, .b = 0 } });
     }
 
     fn memoryFill(self: *FnValidator, off: u32) ValidateError!void {
-        const idx = try self.cursor.u32Leb();
-        _ = try self.outer.memoryAt(idx, self.ec, off);
+        try self.reservedZeroByte(off);
+        _ = try self.outer.memoryAt(0, self.ec, off);
         try self.pop3i32();
-        try self.emit(.memory_fill, off, .{ .misc = .{ .a = idx, .b = 0 } });
+        try self.emit(.memory_fill, off, .{ .misc = .{ .a = 0, .b = 0 } });
     }
 
     fn tableInit(self: *FnValidator, off: u32) ValidateError!void {
@@ -2798,7 +2806,11 @@ test "memory loads, stores, size, grow, and memarg checks" {
     const cases = [_]struct { bytes: []const u8, err: ValidateError }{
         .{ .bytes = "\x41\x00\x28\x03\x00\x0b", .err = error.BadAlignment },
         .{ .bytes = "\x41\x00\x28\x02\x80\x80\x80\x80\x80\x00\x0b", .err = error.BadLeb128 },
-        .{ .bytes = "\x41\x00\x28\x42\x01\x00\x0b", .err = error.BadMemoryIndex },
+        // Multi-memory memarg flag: bit 0x40 is not a memory index in Core 2.0.
+        .{ .bytes = "\x41\x00\x28\x42\x00\x00\x0b", .err = error.BadAlignment },
+        // Memop flags 0x80 and up are malformed, matching align.wast:967/986.
+        .{ .bytes = "\x41\x00\x28\x80\x01\x00\x0b", .err = error.BadMemArg },
+        .{ .bytes = "\x41\x00\x28\x80\x02\x00\x0b", .err = error.BadMemArg },
     };
     for (cases) |case| {
         @memcpy(buf[0..case.bytes.len], case.bytes);
@@ -2812,14 +2824,20 @@ test "memory loads, stores, size, grow, and memarg checks" {
         try testing.expectError(case.err, validate(arena, &raw, null));
     }
 
-    // Overlong accepted encodings: memarg offset 0 and memory.size index 0.
+    // Overlong accepted memarg encodings: alignment 2 and offset 0.
     raw.codes = &[_]RawModule.CodeEntry{testCode("\x41\x00\x28\x02\x80\x00\x0b")};
     const vm2 = try validate(arena, &raw, null);
     try testing.expectEqual(MemArg{ .offset = 0, .alignment = 2 }, vm2.funcs[0].code[1].imm.memarg);
+    raw.codes = &[_]RawModule.CodeEntry{testCode("\x41\x00\x28\x82\x00\x00\x0b")};
+    const vm3 = try validate(arena, &raw, null);
+    try testing.expectEqual(MemArg{ .offset = 0, .alignment = 2 }, vm3.funcs[0].code[1].imm.memarg);
 
+    // memory.size takes a single zero byte, so an overlong zero is invalid.
     raw.codes = &[_]RawModule.CodeEntry{testCode("\x3f\x00\x0b")};
     _ = try validate(arena, &raw, null);
     raw.codes = &[_]RawModule.CodeEntry{testCode("\x3f\x01\x0b")};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+    raw.codes = &[_]RawModule.CodeEntry{testCode("\x3f\x80\x00\x0b")};
     try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
 
     // Store type checking.
@@ -2833,11 +2851,15 @@ test "memory loads, stores, size, grow, and memarg checks" {
     raw.types = &types_bad;
     try testing.expectError(error.TypeMismatch, validate(arena, &raw, null));
 
-    // memory.grow: (i32) -> i32.
+    // memory.grow: (i32) -> i32, same single reserved zero byte as memory.size.
     const grow_ft: FuncType = .{ .params = &.{.i32}, .results = &.{.i32} };
     raw.types = &[_]FuncType{grow_ft};
     raw.codes = &[_]RawModule.CodeEntry{testCode("\x20\x00\x40\x00\x0b")};
     _ = try validate(arena, &raw, null);
+    raw.codes = &[_]RawModule.CodeEntry{testCode("\x20\x00\x40\x01\x0b")};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+    raw.codes = &[_]RawModule.CodeEntry{testCode("\x20\x00\x40\x80\x00\x0b")};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
 }
 
 test "bulk memory instructions" {
@@ -2889,6 +2911,39 @@ test "bulk memory instructions" {
 
     raw.codes = &[_]RawModule.CodeEntry{testCode("\xfc\x0a\x01\x00\x0b")};
     try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+
+    // memory.init/copy/fill reserved memory-index bytes are literal 0x00
+    // bytes in Core 2.0; overlong zeros are rejected like memory.size/grow.
+    // The dataidx before memory.init's reserved byte stays a u32 LEB.
+    const init_data_overlong = "\x41\x00\x41\x00\x41\x00\xfc\x08\x80\x00\x00\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(init_data_overlong)};
+    const vm5 = try validate(arena, &raw, null);
+    try testing.expectEqual(Op.memory_init, vm5.funcs[0].code[3].op);
+    try testing.expectEqual(@as(u32, 0), vm5.funcs[0].code[3].imm.misc.a);
+    try testing.expectEqual(@as(u32, 0), vm5.funcs[0].code[3].imm.misc.b);
+    const init_bad_mem = "\x41\x00\x41\x00\x41\x00\xfc\x08\x00\x80\x00\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(init_bad_mem)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+    const init_bad_nonzero = "\x41\x00\x41\x00\x41\x00\xfc\x08\x00\x01\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(init_bad_nonzero)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+
+    const copy_bad_dst = "\x41\x00\x41\x00\x41\x00\xfc\x0a\x80\x00\x00\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(copy_bad_dst)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+    const copy_bad_src = "\x41\x00\x41\x00\x41\x00\xfc\x0a\x00\x80\x00\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(copy_bad_src)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+    const copy_bad_nonzero = "\x41\x00\x41\x00\x41\x00\xfc\x0a\x00\x01\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(copy_bad_nonzero)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+
+    const fill_overlong = "\x41\x00\x41\x00\x41\x00\xfc\x0b\x80\x00\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(fill_overlong)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
+    const fill_bad_mem = "\x41\x00\x41\x00\x41\x00\xfc\x0b\x01\x0b";
+    raw.codes = &[_]RawModule.CodeEntry{testCode(fill_bad_mem)};
+    try testing.expectError(error.BadMemoryIndex, validate(arena, &raw, null));
 }
 
 test "table instructions and ref instructions" {
@@ -2925,11 +2980,13 @@ test "table instructions and ref instructions" {
     raw.codes = &[_]RawModule.CodeEntry{testCode("\x20\x00\x20\x01\x26\x00\x0b")};
     _ = try validate(arena, &raw, null);
 
-    // table.size () -> i32.
+    // table.size () -> i32, with a u32 LEB table index (overlong zero valid).
     raw.types = &[_]FuncType{.{ .params = &.{}, .results = &.{.i32} }};
     raw.codes = &[_]RawModule.CodeEntry{testCode("\xfc\x10\x00\x0b")};
     const vm2 = try validate(arena, &raw, null);
     try testing.expectEqual(Op.table_size, vm2.funcs[0].code[0].op);
+    raw.codes = &[_]RawModule.CodeEntry{testCode("\xfc\x10\x80\x00\x0b")};
+    _ = try validate(arena, &raw, null);
 
     // table.grow (funcref, i32) -> i32.
     raw.types = &[_]FuncType{.{ .params = &.{ .funcref, .i32 }, .results = &.{.i32} }};

@@ -344,14 +344,19 @@ type; runtime zero-fills `[param_count, local_count)`.
 Validation includes: type stack and control stack per spec 2.0, block types
 (empty, single valtype, or type index), multi-value, `select` typed/untyped,
 `br_table` label type agreement, `call_indirect` type index and table index,
-memarg alignment and offset fit `u32`, local/global/table/memory/data/elem
-bounds, constant expression restrictions (const, `global.get` of imported
+memarg alignment and offset fit `u32` (Core 2.0 has no multi-memory flag;
+flags 0x80 and up are `BadMemArg`), `memory.size`/`memory.grow` and the bulk
+memory reserved memory-index bytes take a single zero byte (not a u32 LEB),
+local/global/table/memory/data/elem bounds, constant expression restrictions
+(const, `global.get` of imported
 immutable global, extended-const add/sub/mul for i32/i64, `ref.null func`,
 `ref.func`), limits min<=max, at most one memory (`MultipleMemories`), at most
 one table (`MultiTableUnsupported`), funcref only (`ExternRefUnsupported`), and
 rejection of every out-of-scope opcode from the decoder's prefix table.
-`call_indirect` overlong table/type LEB encodings are accepted (unsigned LEB up
-to the spec max byte count) and normalized.
+`call_indirect` overlong table/type LEB encodings and table indices in
+`table.*` are accepted (unsigned LEB up to the spec max byte count) and
+normalized. `memory.init`, `memory.copy`, and `memory.fill` reserved
+memory-index bytes are literal 0x00 bytes, so an overlong zero is rejected.
 
 `ConstOp = union(enum) { i32: i32, i64: i64, f32: f32, f64: f64,
 global_get: u32, i32_add, i32_sub, i32_mul, i64_add, i64_sub, i64_mul,
