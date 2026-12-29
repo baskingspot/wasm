@@ -123,6 +123,97 @@ pub const WasmResolved = struct {
 // independent collector state, so unrelated instances never race here.
 threadlocal var live_cores: ?*Core = null;
 threadlocal var in_gc: bool = false;
+threadlocal var execution_depth: u32 = 0;
+threadlocal var active_roots: ?*Core = null;
+threadlocal var previous_result_roots: ?*Core = null;
+threadlocal var next_result_roots: ?*Core = null;
+threadlocal var previous_results_released: bool = false;
+threadlocal var releasing_result_roots: bool = false;
+
+fn rootActive(core: *Core) void {
+    if (core.active_rooted) return;
+    core.retainExternal();
+    core.active_rooted = true;
+    core.active_next = active_roots;
+    active_roots = core;
+}
+
+fn rootResult(core: *Core) void {
+    if (execution_depth != 1) return rootActive(core);
+    if (core.result_rooted) return;
+    core.retainExternal();
+    core.result_rooted = true;
+    core.result_next = next_result_roots;
+    next_result_roots = core;
+}
+
+fn rootActiveHandle(handle: u64) void {
+    if (execution_depth == 0) return;
+    if (handleOwnerCore(handle)) |core| rootActive(core);
+}
+
+fn rootResultHandle(handle: u64) void {
+    if (execution_depth == 0) return;
+    if (handleOwnerCore(handle)) |core| rootResult(core);
+}
+
+fn releaseActiveRoots() void {
+    var core = active_roots;
+    active_roots = null;
+    while (core) |current| {
+        core = current.active_next;
+        current.active_next = null;
+        current.active_rooted = false;
+        current.releaseExternal();
+    }
+}
+
+fn releasePreviousResultRoots() void {
+    if (releasing_result_roots or previous_result_roots == null) return;
+    releasing_result_roots = true;
+    var core = previous_result_roots;
+    previous_result_roots = null;
+    while (core) |current| {
+        core = current.result_next;
+        current.result_next = null;
+        current.result_rooted = false;
+        current.releaseExternal();
+    }
+    releasing_result_roots = false;
+    collectUnreachable();
+}
+
+fn enterExecution() bool {
+    execution_depth += 1;
+    if (execution_depth != 1) return false;
+    assert(active_roots == null);
+    assert(next_result_roots == null);
+    previous_results_released = false;
+    return true;
+}
+
+fn finishArgumentRoots(outermost: bool) void {
+    if (!outermost) return;
+    releasePreviousResultRoots();
+    previous_results_released = true;
+}
+
+fn leaveExecution(outermost: bool) void {
+    if (!outermost) {
+        execution_depth -= 1;
+        return;
+    }
+    releaseActiveRoots();
+    if (previous_results_released) {
+        previous_result_roots = next_result_roots;
+    } else {
+        assert(next_result_roots == null);
+    }
+    next_result_roots = null;
+    previous_results_released = false;
+    execution_depth = 0;
+    collectUnreachable();
+}
 
 fn registerCore(core: *Core) void {
     core.gc_prev = null;
@@ -287,6 +378,10 @@ pub const Core = struct {
     gc_mark: bool = false,
     gc_queue_next: ?*Core = null,
     gc_collecting: bool = false,
+    active_next: ?*Core = null,
+    result_next: ?*Core = null,
+    active_rooted: bool = false,
+    result_rooted: bool = false,
 
     pub fn retainRef(self: *Core) void {
         if (self.destroying) return;
@@ -303,24 +398,28 @@ pub const Core = struct {
         if (self.destroying) return;
         assert(self.refs > 0);
         self.refs -= 1;
-        if (self.refs == 0) self.destroy();
+        if (self.refs == 0 and execution_depth == 0) self.destroy();
     }
 
     pub fn releaseExternal(self: *Core) void {
         if (self.destroying) return;
+        if (execution_depth == 0 and !releasing_result_roots) releasePreviousResultRoots();
         assert(self.refs > 0);
         assert(self.external_refs > 0);
         self.refs -= 1;
         self.external_refs -= 1;
         if (self.refs == 0) {
-            self.destroy();
+            if (execution_depth == 0) self.destroy();
             return;
         }
-        if (self.external_refs == 0 and !in_gc) collectUnreachable();
+        if (execution_depth != 0 or in_gc or releasing_result_roots) return;
+        if (self.external_refs == 0) collectUnreachable();
     }
 
     fn destroy(self: *Core) void {
         if (self.destroying) return;
+        assert(!self.active_rooted);
+        assert(!self.result_rooted);
         self.destroying = true;
         const gpa = self.gpa;
         const raw = &self.module.raw;
@@ -406,10 +505,11 @@ pub const Core = struct {
     /// Funcref indices become owned handles; out-of-range indices fail.
     pub fn valueToSlot(self: *Core, value: Value) error{TypeMismatch}!u64 {
         return switch (value) {
-            .funcref => |ref| if (ref) |index|
-                self.funcRefHandle(index) orelse error.TypeMismatch
-            else
-                0,
+            .funcref => |ref| if (ref) |index| blk: {
+                const handle = self.funcRefHandle(index) orelse return error.TypeMismatch;
+                rootActiveHandle(handle);
+                break :blk handle;
+            } else 0,
             else => value.encode(),
         };
     }
@@ -716,9 +816,12 @@ pub fn callFunc(self: *Instance, func_index: u32, args: []const Value) CallError
         return error.OperandStackExhausted;
     }
 
+    const outermost = enterExecution();
+    defer leaveExecution(outermost);
     for (args, 0..) |arg, i| {
         self.values[i] = self.valueToSlot(arg) catch return error.ArgumentTypeMismatch;
     }
+    finishArgumentRoots(outermost);
     self.sp = @intCast(args.len);
 
     const results = self.callEntry(func_index, ftype) catch |err| {
@@ -958,6 +1061,7 @@ fn decodeArgs(
 fn collectResults(self: *const Instance, result_types: []const Valtype) Results {
     var results: Results = .{ .len = @intCast(result_types.len) };
     for (result_types, 0..) |valtype, i| {
+        if (valtype == .funcref) rootResultHandle(self.values[i]);
         results.buf[i] = self.slotToValue(valtype, self.values[i]);
     }
     return results;
@@ -2976,6 +3080,128 @@ test "unreachable core cycles collect without teardown allocations" {
 
     try testing.expectEqual(@as(?*Core, null), live_cores);
     try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+/// Provider whose function clears the imported table entry before returning.
+fn buildClearingProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "f", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x41, 0, 0xd0, 0x70, 0x26, 0, 0x41, 33, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Defined-table caller, plus an export that returns a table funcref after
+/// clearing its counted table reference.
+fn buildDefinedTableCaller(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x00\x01\x70" });
+    w.funcSection(&.{ 0, 1 });
+    const table_sec = [_]u8{ 0x01, 0x70, 0x00, 0x01 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{
+        .{ .name = "call", .kind = 0, .index = 0 },
+        .{ .name = "clear", .kind = 0, .index = 1 },
+    });
+    const call_body = [_]u8{ 0, 0x41, 0, 0x11, 0, 0, 0x0b };
+    const clear_body = [_]u8{ 0, 0x25, 0, 0x41, 0, 0xd0, 0x70, 0x26, 0, 0x0b };
+    w.codeSection(&.{ &call_body, &clear_body });
+}
+
+test "clearing a table cannot free the executing provider core" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    try table.set(0, a.funcRefHandle(0).?);
+    a.deinit();
+    module_a.deinit();
+
+    failing.fail_index = failing.alloc_index;
+    const allocations = failing.allocations;
+    try testing.expectEqual(@as(i32, 33), (try b.call("call", .{})).single().i32);
+    b.deinit();
+    module_b.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "returned funcref roots its core until final teardown" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    try table.set(0, a.funcRefHandle(0).?);
+    a.deinit();
+    module_a.deinit();
+
+    const result = try b.call("clear", .{});
+    try testing.expectEqual(@as(?FuncRef, 0), result.single().funcref);
+    b.deinit();
+    module_b.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "overwriting a host global retains a returned funcref first" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var root: Global = .init(.funcref, .mutable, .{ .funcref = null });
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+    root.setSlot(b.funcRefHandle(0).?);
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    const handle = a.funcRefHandle(0).?;
+    try table.set(0, handle);
+    a.deinit();
+    module_a.deinit();
+
+    _ = try b.call("clear", .{});
+    root.setSlot(handle);
+    b.deinit();
+    module_b.deinit();
+    try testing.expectEqual(handle, root.getSlot());
+    root.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
     try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
 }
 
