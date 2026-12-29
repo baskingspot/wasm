@@ -1,14 +1,16 @@
 # wasm: WebAssembly in Zig: a core validator and interpreter, and a WASI preview1 host. `just --list` shows the recipes.
 # AGENTS.md holds the working conventions.
 
+markdown := "README.md AGENTS.md CHANGELOG.md THIRD_PARTY.md examples/README.md bench/README.md test/acceptance/README.md docs/content docs/config.toml docs/slop .github wrangler.jsonc"
+
 [private]
 default:
     @just --list
 
-[doc("Unit tests")]
+[doc("Unit tests; args pass to both test binaries: just test -- --filter=Decoder")]
 [group("test")]
-test:
-    zig build test --summary all
+test *ARGS:
+    zig build test --summary all {{ ARGS }}
 
 [doc("Run the WebAssembly spec testsuite through the WAST runner; paths select files (just wast test/testsuite/i32.wast), the default is every script, checked against test/wast/expected.txt")]
 [group("test")]
@@ -50,9 +52,9 @@ fuzz-x86:
 lint:
     ziglint
     baskingspot-lint src
-    ziglint fmt --check src test bench examples build.zig
+    ziglint fmt --check src test bench examples docs/examples build.zig
     nix fmt -- --ci
-    oxfmt --check README.md AGENTS.md CHANGELOG.md test/acceptance/README.md docs/slop .github
+    oxfmt --check {{ markdown }}
     actionlint
     zizmor .
     just --fmt --check
@@ -60,11 +62,41 @@ lint:
 [doc("Format everything lint checks")]
 [group("lint")]
 fmt:
-    ziglint fmt src test bench examples build.zig
+    ziglint fmt src test bench examples docs/examples build.zig
     nix fmt
-    oxfmt README.md AGENTS.md CHANGELOG.md test/acceptance/README.md docs/slop .github
+    oxfmt {{ markdown }}
     just --fmt
 
-[doc("Everything CI runs: the tests, conformance, acceptance, demo, benchmark smoke, and lint")]
+[doc("Everything CI runs: the tests, conformance, acceptance, demo, benchmark smoke, lint, guide examples, and the site build")]
 [group("ci")]
-ci: test wast acceptance demo bench-smoke lint
+ci: test wast acceptance demo bench-smoke lint doc-examples doc
+
+[doc("Compile and run the guide examples as a separate consumer of the package")]
+[group("docs")]
+doc-examples:
+    cd docs/examples && zig build test --summary all
+
+[doc("Build the site into zig-out/site/wasm/: the guide and the combined wasm and wasm-wasi API reference")]
+[group("docs")]
+doc: api
+    baskingspot-docs build wasm
+
+[doc("Edit the guide with live reload (http://127.0.0.1:1111), API reference included")]
+[group("docs")]
+guide: api
+    baskingspot-docs serve wasm
+
+# The shared theme reads one API document. The root supplies the public names;
+# the defining files supply members because docgen does not expand @This() aliases.
+[private]
+api:
+    docgen --root src/root.zig --title wasm --repo-url https://github.com/baskingspot/wasm --rev main --format json --out docs/data/core
+    for file in Call Decoder Global Import Instance Memory Module Table trap Validator Value; do docgen --root "src/$file.zig" --title wasm --repo-url https://github.com/baskingspot/wasm --rev main --format json --out "docs/data/definitions/$file" || exit; done
+    docgen --root src/wasi/root.zig --title wasm --repo-url https://github.com/baskingspot/wasm --rev main --format json --out docs/data/wasi
+    jq -s -f docs/merge-api.jq docs/data/core/api.json docs/data/definitions/*/api.json docs/data/wasi/api.json > docs/data/api.json
+    rm -r docs/data/core docs/data/definitions docs/data/wasi
+
+[doc("Deploy the rendered docs to Cloudflare as an assets-only Worker. Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID when the token can see more than one account")]
+[group("docs")]
+doc-deploy: doc
+    wrangler deploy

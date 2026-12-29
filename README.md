@@ -1,52 +1,49 @@
-# wasm
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/static/logo-dark.svg">
+    <img src="docs/static/logo.svg" alt="wasm" height="48">
+  </picture>
+</h1>
 
 WebAssembly in Zig: a core validator and interpreter, and a WASI preview1 host.
 
-This project is incubating. It is unstable, its API will change, and it is not ready to depend on.
+wasm decodes, validates, and runs a WebAssembly core 2.0 subset: bulk memory, multi-value, sign extension, nontrapping float-to-int, mutable globals, extended const, and funcref tables. `Module.compile` copies the input with your allocator, `Instance.spawn` links imports and preallocates the runtime stacks, and `Instance.call` returns typed `Results`. The core has no C or OS dependency.
 
-`wasm` decodes and validates a core 2.0 binary, then runs it in-process. The model is Lua's embedding shape with wasm's guarantees: a `.wasm` blob as the guest, host functions as the API, numbers across the call boundary, bytes across the guest's linear memory.
-
-The core uses no C and no allocator except at instantiation. Host functions are the only way in or out, and `Limits` caps fuel, memory pages, call depth, and table elements, so the same module, input, and fuel give the same result on every host. `wasm-wasi` runs preview1 programs over a `Capabilities` object the embedder fills in with args, environment, preopens, and an optional `std.Io`.
+`memory.grow` and `table.grow` can reallocate after spawn, within `Limits`. The separate `wasm-wasi` module supplies 45 `wasi_snapshot_preview1` imports over explicit `Capabilities`.
 
 ```zig
-const module = try wasm.Module.compile(gpa, bytes, .{});
+var module: wasm.Module = try .compile(gpa, bytes, .{});
 defer module.deinit();
-var inst = try wasm.Instance.spawn(gpa, &module, .{
+var inst: wasm.Instance = try .spawn(gpa, &module, .{
     .limits = .{ .fuel = 1_000_000, .max_pages = 16 },
-    .imports = &.{.{ .module = "env", .name = "log", .func = &hostLog }},
 });
 defer inst.deinit();
-const answer = try inst.call("transform", .{ 42, 7 });
-fn hostLog(call: *wasm.Call) wasm.Trap!void {
-    const msg = try call.memory().?.read(@intCast(call.arg(0).i32), @intCast(call.arg(1).i32));
-    std.debug.print("{s}\n", .{msg});
-}
+const results = try inst.call("add", .{ 2, 3 });
+const answer = results.single().i32;
 ```
 
 ## What is in it
 
-- The decoder and validator in `Module.compile` check sections and every function body once. Out-of-scope proposals fail with a named `DecodeError` or `ValidateError`, and `Diagnostics` carries the byte offset and, for body errors, the function index.
-- The interpreter executes validated instructions on a shared slot stack. `Limits` caps fuel, memory pages, call depth, stack slots, and table elements; fuel, call-depth, and stack-slot exhaustion trap as `FuelExhausted`, `CallDepthExhausted`, or `OperandStackExhausted`, and memory or table growth returns -1 at its cap.
-- The embedding API is `Module`, `Instance`, `Call`, `Value`, and `Results`, with `Import` bindings for host functions, wasm functions exported by another instance (`Import.wasm_func` with `Instance.exportFunc`), globals, memories, and tables. `Instance.call` converts a tuple of Zig values, `Call.memory` reaches guest bytes, and traps carry `TrapInfo`. A `FuncRef` names one function of one instance, so it keeps its meaning when the host passes it between instances, and `Instance.callRef` calls it. Tables and globals that hold a funcref keep its instance's functions alive until `Table.deinit` or `Global.deinit`.
-- `wasm-wasi` supplies preview1 through `Capabilities` and `Preview1`. `Capabilities` holds args, environment, preopens, and deterministic PRNG and clock defaults; `Capabilities.initIo` or `bindIo` backs file, stdio, clock, and random calls with `std.Io`; `Preview1.imports` binds all 45 `wasi_snapshot_preview1` functions.
-- The WAST runner executes the vendored spec testsuite in `test/testsuite/` with recorded skips, and the acceptance harness builds Zig `wasm32-wasi` and `wasm32-freestanding` guests and compares WASI output with native builds.
-- `examples/run.zig` is a small showcase CLI over the same runtime: `wasm-run run` runs a WASI command module with `--dir` preopens and `--env` entries under `Limits`, and `wasm-run call` calls an export of a freestanding module with an `env.log` host import.
-- `bench/` times the interpreter over fixed fixtures on `baskingspot/testingx`'s Go-style benchmark engine, and `test/fuzz/` mutates seed modules through decode, validate, spawn, and call.
+- [Compile and instantiate](https://baskingspot.dev/wasm/#compile-and-instantiate): `Module.compile` owns the input bytes and validates every function body, while `Diagnostics` reports byte offsets and function indices.
+- [Call exports](https://baskingspot.dev/wasm/#call-exports): `Instance.call` converts Zig values into `Value`, and `callRef` calls a `FuncRef`. `TrapInfo` attributes traps to an instance and module offset.
+- [Host functions](https://baskingspot.dev/wasm/#host-functions): `Import` binds a `HostFn` or another instance's `FuncRef`, and `func_type` checks a fixed host signature at spawn. `Call` carries typed arguments, results, exit requests, and guest memory.
+- [Memory and lifetimes](https://baskingspot.dev/wasm/#memory-and-lifetimes): `Memory.read` and `write` check guest bounds, `grow` returns -1 at its cap, and runtime objects have explicit owners.
+- [Resource limits](https://baskingspot.dev/wasm/#resource-limits): `Limits` caps fuel, memory pages, call depth, value slots, and table elements.
+- [WASI preview1](https://baskingspot.dev/wasm/#wasi-preview1): `Capabilities` holds args, environment, preopens, clocks, and random sources, and `Preview1.imports` binds the 45 preview1 names.
+
+`Module.compile` rejects these features. Depending on the encoding, the error is `error.BadOpcode`, `error.BadValtype`, or a feature-specific error.
 
 Not implemented:
 
-- `simd128` (`SimdUnsupported`).
-- Threads, atomics, and shared memory (`ThreadsUnsupported`, `AtomicsUnsupported`).
-- GC (`GcUnsupported`).
-- Exception handling (`ExceptionsUnsupported`).
-- Tail calls (`TailCallUnsupported`).
-- `memory64` (`Memory64Unsupported`).
-- Multiple memories (`MultipleMemories`).
-- Multiple tables (`MultiTableUnsupported`).
-- `externref` (`ExternRefUnsupported`) and typed references; `funcref` is the only reference type.
-- Components and WASI 0.2 or later; the import module is `wasi_snapshot_preview1` (`ComponentUnsupported`).
-- Emscripten `env.*` imports; bind them yourself or linking fails as `UnknownImport`.
-- Native code generation or JIT; the interpreter is the only backend.
+- SIMD.
+- Threads, atomics, and shared memory.
+- GC, exception handling, and tail calls.
+- `memory64`, multiple memories, and multiple tables.
+- `externref` and typed references; `funcref` is the only reference type.
+- Components and WASI 0.2 or later.
+- WASI sockets (`errno.OPNOTSUPP`) and fd readiness or other non-clock `poll_oneoff` subscriptions (`errno.ENOTSUP`).
+- Emscripten `env.*` imports; an unbound import fails with `error.UnknownImport`.
+- Native code generation; `Module.compile` produces input for the interpreter.
 
 ## Install
 
@@ -62,21 +59,31 @@ exe.root_module.addImport("wasm", wasm.module("wasm"));
 exe.root_module.addImport("wasm-wasi", wasm.module("wasm-wasi"));
 ```
 
-wasm requires Zig 0.17.1 or later in the 0.17 series.
+The package name collides with `std.wasm`. Bind the package as `wasmx` when you use both namespaces.
+
+wasm builds with Zig 0.17.1 or later in the 0.17 series. `wasm-wasi` is tested on Linux hosts, and Windows host support is not claimed.
 
 ## Documentation
 
-No published guide or API reference while the package is incubating. The `//!` and `///` comments in `src/` state the contract, starting at [`src/root.zig`](src/root.zig). [`examples/README.md`](examples/README.md) describes the showcase CLI and the demo, [`bench/README.md`](bench/README.md) describes the benchmark fixtures and method, and [`test/acceptance/README.md`](test/acceptance/README.md) describes the acceptance guests.
+- The [guide](https://baskingspot.dev/wasm/) covers embedding, host functions, memory, lifetimes, limits, and WASI.
+- The [API reference](https://baskingspot.dev/wasm/api/) documents every public symbol.
+- [`docs/examples/`](docs/examples/) is a separate consumer of the package. `just doc-examples` compiles and runs the guide's examples.
+- [`examples/README.md`](examples/README.md) describes the `wasm-run` CLI and its five demo beats.
+- [`test/acceptance/README.md`](test/acceptance/README.md) describes the Zig guest programs and native-output comparison.
 
 ## Work on it
 
-Direnv loads the dev shell, which provides Zig 0.17.1 and `wasm-tools`, plus `qemu-user` on Linux for `just fuzz-x86`. `just ci` runs what CI runs: `just test`, `just wast`, `just acceptance`, `just demo`, `just bench-smoke`, and `just lint`.
+```sh
+just ci
+```
 
-`just test` runs the unit tests through `baskingspot/testingx`'s runner, with a filter passed through to the test binaries (`zig build test -- --filter=Decoder`). `just wast` runs the spec suite, `just acceptance` builds and runs the Zig guests, `just demo` runs the CLI showcase (`examples/run.zig` over the demo guests in `examples/`, checked beat by beat by `examples/demo.zig`), `just fuzz` runs the mutation harness, `just fuzz-x86` runs its x86_64 Debug smoke under `qemu-user`, and `just bench` runs the interpreter benchmarks on testingx's Go-style benchmark engine, printing `benchstat`-compatible rows; `just bench-smoke` runs them once as a gate, and [`bench/README.md`](bench/README.md) describes the method.
+Direnv loads the dev shell from `.envrc`, which provides the toolchain, `wasm-tools`, and the site tools. `just` lists the recipes, and `just ci` runs what CI runs.
+
+`just guide` serves the guide with live reload. `just doc` builds the guide and API reference into `zig-out/site/wasm/`. `just fuzz` runs the mutation harness, and `just fuzz-x86` runs its x86_64 Debug smoke under `qemu-user` on Linux.
 
 ## License
 
-MIT. See [`LICENSE`](LICENSE). The vendored WebAssembly testsuite in `test/testsuite/` is Apache-2.0; [`THIRD_PARTY.md`](THIRD_PARTY.md) lists its terms and the pinned commit.
+MIT. See [`LICENSE`](LICENSE). [`THIRD_PARTY.md`](THIRD_PARTY.md) lists the vendored WebAssembly testsuite's Apache-2.0 terms and pinned commit. The logo files in `docs/static/` are baskingspot marks and are not covered by the MIT license. See [`docs/static/LICENSE`](docs/static/LICENSE).
 
 ## How it's made
 
