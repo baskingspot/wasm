@@ -13,11 +13,13 @@ const testing = std.testing;
 
 const wasm = @import("wasm");
 const Call = wasm.Call;
+const FuncType = wasm.FuncType;
 const Import = wasm.Import;
 const HostFn = Import.HostFn;
 const Imports = wasm.Imports;
 const Memory = wasm.Memory;
 const Trap = wasm.Trap;
+const Valtype = wasm.Valtype;
 
 const abi = @import("abi.zig");
 const Capabilities = @import("Capabilities.zig");
@@ -80,15 +82,50 @@ const impls = [_]HostFn{
     &sockShutdown,
 };
 
+fn valtypesOf(comptime vals: []const abi.Val) []const Valtype {
+    comptime {
+        var out: [vals.len]Valtype = undefined;
+        for (vals, 0..) |val, i| {
+            out[i] = switch (val) {
+                .i32 => .i32,
+                .i64 => .i64,
+            };
+        }
+        const final = out;
+        return &final;
+    }
+}
+
+const func_types: [func_count]FuncType = blk: {
+    var table: [func_count]FuncType = undefined;
+    for (abi.funcs, 0..) |sig, i| {
+        table[i] = .{
+            .params = valtypesOf(sig.params),
+            .results = valtypesOf(sig.results),
+        };
+    }
+    break :blk table;
+};
+
+fn checkedHandler(comptime index: usize, comptime handler: HostFn) HostFn {
+    return struct {
+        fn entry(view: *Call) Trap!void {
+            if (!view.func_type.eql(func_types[index])) return error.HostTrap;
+            return handler(view);
+        }
+    }.entry;
+}
+
 pub fn init(caps: *Capabilities) Preview1 {
     comptime assert(abi.funcs.len == func_count);
     comptime assert(impls.len == func_count);
     var self: Preview1 = .{ .caps = caps, .imports_table = undefined };
-    for (impls, 0..) |func, index| {
+    inline for (impls, 0..) |func, index| {
         self.imports_table[index] = .{
             .module = module_name,
             .name = abi.funcs[index].name,
-            .func = func,
+            .func = checkedHandler(index, func),
+            .func_type = func_types[index],
         };
     }
     return self;
@@ -739,7 +776,7 @@ fn argI64(call: *Call, index: u32) i64 {
 }
 
 fn returnErrno(call: *Call, code: abi.Errno) Trap!void {
-    if (call.resultCount() == 0) return;
+    if (call.resultCount() != 1 or call.resultType(0) != .i32) return error.HostTrap;
     const value: i32 = @intCast(@backingInt(code));
     call.setResult(0, .{ .i32 = value });
 }
@@ -1749,6 +1786,8 @@ test "import table exposes all 45 preview1 functions" {
         try testing.expectEqualStrings(module_name, entry.module);
         try testing.expectEqualStrings(abi.funcs[index].name, entry.name);
         try testing.expect(entry.func != null);
+        try testing.expect(entry.func_type != null);
+        try testing.expect(entry.func_type.?.eql(func_types[index]));
         try testing.expect(entry.context != null);
         try testing.expectEqual(@as(*anyopaque, @ptrCast(&preview)), entry.context.?);
         try testing.expect(entry.global == null);
@@ -2505,4 +2544,105 @@ test "poll_oneoff honors absolute and relative deadlines with a manual clock" {
     try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(288, 4)));
     const second = abi.decodeEvent(try memory.read(192, 32));
     try testing.expectEqual(@as(u64, 0x41), second.userdata);
+}
+
+fn buildWasiImportModule(
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    params: []const Valtype,
+    results: []const Valtype,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "\x00asm\x01\x00\x00\x00");
+
+    // Type section (id 1): one function type.
+    const type_len: u8 = @intCast(4 + params.len + results.len);
+    try out.appendSlice(gpa, &.{ 1, type_len, 1, 0x60, @intCast(params.len) });
+    for (params) |vt| try out.append(gpa, @backingInt(vt));
+    try out.append(gpa, @intCast(results.len));
+    for (results) |vt| try out.append(gpa, @backingInt(vt));
+
+    // Import section (id 2): one function import from `wasi_snapshot_preview1`.
+    const imp_len: u8 = @intCast(1 + 1 + module_name.len + 1 + name.len + 2);
+    try out.appendSlice(gpa, &.{ 2, imp_len, 1, @intCast(module_name.len) });
+    try out.appendSlice(gpa, module_name);
+    try out.append(gpa, @intCast(name.len));
+    try out.appendSlice(gpa, name);
+    try out.appendSlice(gpa, &.{ 0x00, 0x00 });
+    return out.toOwnedSlice(gpa);
+}
+
+test "wasi imports reject mismatched signatures at link time" {
+    const gpa = testing.allocator;
+    var caps: Capabilities = try .init(gpa);
+    defer caps.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const BadCase = struct {
+        name: []const u8,
+        params: []const Valtype,
+        results: []const Valtype,
+    };
+    const bad_cases = [_]BadCase{
+        .{ .name = "fd_write", .params = &.{}, .results = &.{.i32} },
+        .{ .name = "fd_write", .params = &.{ .i64, .i32, .i32, .i32 }, .results = &.{.i32} },
+        .{ .name = "fd_write", .params = &.{ .i32, .i32, .i32, .i32 }, .results = &.{.i64} },
+        .{ .name = "fd_write", .params = &.{ .i32, .i32, .i32, .i32 }, .results = &.{} },
+        .{
+            .name = "fd_write",
+            .params = &.{ .i32, .i32, .i32, .i32 },
+            .results = &.{ .i32, .i32 },
+        },
+        .{ .name = "proc_exit", .params = &.{.i64}, .results = &.{} },
+        .{ .name = "proc_exit", .params = &.{.i32}, .results = &.{.i32} },
+    };
+
+    for (bad_cases) |case| {
+        const wire = try buildWasiImportModule(gpa, case.name, case.params, case.results);
+        defer gpa.free(wire);
+        var module: wasm.Module = try .compile(gpa, wire, .{});
+        defer module.deinit();
+        try testing.expectError(
+            error.ImportTypeMismatch,
+            wasm.Instance.spawn(gpa, &module, .{ .imports = table }),
+        );
+    }
+
+    const ok_wire = try buildWasiImportModule(
+        gpa,
+        "fd_write",
+        &.{ .i32, .i32, .i32, .i32 },
+        &.{.i32},
+    );
+    defer gpa.free(ok_wire);
+    var ok_module: wasm.Module = try .compile(gpa, ok_wire, .{});
+    defer ok_module.deinit();
+    var inst: wasm.Instance = try .spawn(gpa, &ok_module, .{ .imports = table });
+    defer inst.deinit();
+}
+
+test "wasi handlers trap HostTrap instead of panicking on mismatched Call" {
+    var caps: Capabilities = try .init(testing.allocator);
+    defer caps.deinit();
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    const fd_write = findImport(table, "fd_write").?;
+    const wrong_params = [_]Valtype{.i64};
+    const wrong_results = [_]Valtype{.i64};
+    const wrong_type: FuncType = .{ .params = &wrong_params, .results = &wrong_results };
+    const wrong_args = [_]wasm.Value{.{ .i64 = 1 }};
+    var call: Call = .init(&wrong_type, &wrong_args, &memory, @ptrCast(&preview), null);
+    try testing.expectError(error.HostTrap, fd_write.func.?(&call));
+
+    const proc_exit = findImport(table, "proc_exit").?;
+    const bad_exit_params = [_]Valtype{.i64};
+    const no_results: [0]Valtype = .{};
+    const bad_exit_type: FuncType = .{ .params = &bad_exit_params, .results = &no_results };
+    var exit_call: Call = .init(&bad_exit_type, &wrong_args, &memory, @ptrCast(&preview), null);
+    try testing.expectError(error.HostTrap, proc_exit.func.?(&exit_call));
 }

@@ -12,6 +12,7 @@ const Trap = @import("trap.zig").Trap;
 const values = @import("Value.zig");
 const Diagnostics = values.Diagnostics;
 const FuncRef = values.FuncRef;
+const FuncType = values.FuncType;
 const Limits = values.Limits;
 
 pub const HostFn = *const fn (call: *Call) Trap!void;
@@ -24,6 +25,10 @@ module: []const u8,
 name: []const u8,
 func: ?HostFn = null,
 context: ?*anyopaque = null,
+/// Optional expected signature for `func`. When set, `Instance.spawn` rejects
+/// a module whose import declares a different signature with
+/// `ImportTypeMismatch`.
+func_type: ?FuncType = null,
 /// Function of another live instance, from `Instance.exportFunc`. Calls push
 /// frames on the caller's stack, so they never re-enter `Instance.callRef`.
 wasm_func: ?FuncRef = null,
@@ -39,7 +44,7 @@ pub const SpawnOptions = struct {
 };
 
 /// Number of binding fields set; exactly one must be non-null for a valid
-/// import. `context` is auxiliary and not counted.
+/// import. `context` and `func_type` are auxiliary and not counted.
 pub fn bindingCount(self: Import) u8 {
     var count: u8 = 0;
     if (self.func != null) count += 1;
@@ -67,6 +72,15 @@ test "import binding count reflects non-null bindings" {
     try testing.expect(func_import.func != null);
     try testing.expectEqualStrings("env", func_import.module);
     try testing.expectEqualStrings("log", func_import.name);
+
+    const typed_func: Import = .{
+        .module = "env",
+        .name = "log",
+        .func = &hostLog,
+        .func_type = .{ .params = &.{.i32}, .results = &.{} },
+    };
+    try testing.expectEqual(@as(u8, 1), typed_func.bindingCount());
+    try testing.expect(typed_func.func_type != null);
 
     var global: Global = .init(.i32, .mutable, .{ .i32 = 0 });
     const global_import: Import = .{ .module = "env", .name = "g", .global = &global };
