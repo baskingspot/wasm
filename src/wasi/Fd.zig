@@ -12,8 +12,10 @@ const abi = @import("abi.zig");
 const Fd = @This();
 
 pub const Access = struct {
-    read: bool = false,
-    write: bool = false,
+    read: bool,
+    write: bool,
+
+    pub const empty: Access = .{ .read = false, .write = false };
 };
 
 pub const Stdio = enum { stdin, stdout, stderr };
@@ -76,12 +78,12 @@ const stdio_out_rights: u64 =
     abi.RIGHTS_POLL_FD_READWRITE;
 
 kind: Kind,
-flags: u16 = 0,
+flags: u16,
 rights: u64,
-inheriting: u64 = 0,
+inheriting: u64,
 /// Tracked stream position for regular files; positional I/O keeps seeking
 /// portable across every `Io` implementation.
-offset: u64 = 0,
+offset: u64,
 
 pub const Kind = union(enum) {
     stdio: Stdio,
@@ -94,10 +96,13 @@ pub const Kind = union(enum) {
 pub fn standard(which: Stdio) Fd {
     return .{
         .kind = .{ .stdio = which },
+        .flags = 0,
         .rights = switch (which) {
             .stdin => stdin_rights,
             .stdout, .stderr => stdio_out_rights,
         },
+        .inheriting = 0,
+        .offset = 0,
     };
 }
 
@@ -105,8 +110,10 @@ pub fn preopen(index: u32, access: Access) Fd {
     const rights = rightsFor(access);
     return .{
         .kind = .{ .preopen = index },
+        .flags = 0,
         .rights = rights,
         .inheriting = rights,
+        .offset = 0,
     };
 }
 

@@ -1358,6 +1358,7 @@ fn openEntry(
             .flags = flags,
             .rights = rights,
             .inheriting = inheriting,
+            .offset = 0,
         };
     }
     try guardCreateSymlink(parent, io, leaf, request);
@@ -1377,6 +1378,7 @@ fn openEntry(
             .flags = flags,
             .rights = rights,
             .inheriting = inheriting,
+            .offset = 0,
         };
     }
     return .{
@@ -1384,6 +1386,7 @@ fn openEntry(
         .flags = flags,
         .rights = rights,
         .inheriting = inheriting,
+        .offset = 0,
     };
 }
 
@@ -1891,7 +1894,7 @@ test "random_get fills guest memory deterministically" {
 test "host io operations return NOSYS without a bound io" {
     var caps: Capabilities = try .init(testing.allocator);
     defer caps.deinit();
-    try caps.addPreopen("work", .{ .read = true });
+    try caps.addPreopen("work", .{ .read = true, .write = false });
     var memory: Memory = try .init(testing.allocator, 1, 1);
     defer memory.deinit();
     var preview: Preview1 = .init(&caps);
@@ -1925,7 +1928,7 @@ test "host io operations return NOSYS without a bound io" {
 test "prestat works without io and reports preopen directories" {
     var caps: Capabilities = try .init(testing.allocator);
     defer caps.deinit();
-    try caps.addPreopen("work", .{ .read = true });
+    try caps.addPreopen("work", .{ .read = true, .write = false });
     var memory: Memory = try .init(testing.allocator, 1, 1);
     defer memory.deinit();
     var preview: Preview1 = .init(&caps);
@@ -2191,7 +2194,7 @@ fn writeFdSub(mem: *Memory, at: u32, userdata: u64, tag: u8, fd: u32) !void {
 test "fd_renumber maps overflow and invalid targets to BADF" {
     var caps: Capabilities = try .initIo(testing.allocator, testing.io);
     defer caps.deinit();
-    try caps.addPreopen("work", .{ .read = true });
+    try caps.addPreopen("work", .{ .read = true, .write = false });
     var memory: Memory = try .init(testing.allocator, 1, 1);
     defer memory.deinit();
     var preview: Preview1 = .init(&caps);

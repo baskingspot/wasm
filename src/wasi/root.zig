@@ -4,6 +4,7 @@
 //! `wasi_snapshot_preview1` over a capability set the embedder supplies.
 
 const std = @import("std");
+const testing = std.testing;
 
 pub const abi = @import("abi.zig");
 pub const Capabilities = @import("Capabilities.zig");
@@ -12,5 +13,5 @@ pub const Fd = @import("Fd.zig");
 pub const Preview1 = @import("Preview1.zig");
 
 test {
-    std.testing.refAllDecls(@This());
+    testing.refAllDecls(@This());
 }

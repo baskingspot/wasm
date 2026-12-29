@@ -1243,7 +1243,7 @@ const Runner = struct {
         defer materialized.deinit(self.gpa);
 
         const module_ptr = try self.gpa.create(wasm.Module);
-        var diag: wasm.Diagnostics = .{};
+        var diag: wasm.Diagnostics = .empty;
         module_ptr.* = wasm.Module.compile(
             self.gpa,
             materialized.bytes,
@@ -1253,7 +1253,7 @@ const Runner = struct {
             self.failWithDiag(line, "module compile failed", err, &diag);
             return error.CommandFailed;
         };
-        var spawn_diag: wasm.Diagnostics = .{};
+        var spawn_diag: wasm.Diagnostics = .empty;
         const inst = self.spawnNew(module_ptr, &spawn_diag) catch |err| {
             self.failWithDiag(line, "module spawn failed", err, &spawn_diag);
             module_ptr.deinit();
@@ -1297,7 +1297,7 @@ const Runner = struct {
                     self.fail(line, "get \"{s}\": unknown exported global", .{g.name});
                     return .fail_recorded;
                 };
-                var results: wasm.Results = .{};
+                var results: wasm.Results = .empty;
                 results.len = 1;
                 results.buf[0] = global.getValue();
                 return .{ .ok = results };
@@ -1424,7 +1424,7 @@ const Runner = struct {
     ) !void {
         var materialized = try self.materialize(module_form.form, line);
         defer materialized.deinit(self.gpa);
-        var diag: wasm.Diagnostics = .{};
+        var diag: wasm.Diagnostics = .empty;
         const compiled = wasm.Module.compile(
             self.gpa,
             materialized.bytes,
@@ -1435,7 +1435,7 @@ const Runner = struct {
             return error.CommandFailed;
         };
         defer module.deinit();
-        var spawn_diag: wasm.Diagnostics = .{};
+        var spawn_diag: wasm.Diagnostics = .empty;
         const inst = self.spawnNew(&module, &spawn_diag) catch |err| {
             if (isTrapError(err)) {
                 if (trapMatches(message, err)) return;
@@ -1479,7 +1479,7 @@ const Runner = struct {
     fn cmdAssertInvalid(self: *Runner, a: script.AssertModule, line: u32) !void {
         var materialized = try self.materialize(a.module.form, line);
         defer materialized.deinit(self.gpa);
-        var diag: wasm.Diagnostics = .{};
+        var diag: wasm.Diagnostics = .empty;
         const compiled = wasm.Module.compile(
             self.gpa,
             materialized.bytes,
@@ -1505,7 +1505,7 @@ const Runner = struct {
     fn cmdAssertMalformed(self: *Runner, a: script.AssertMalformed, line: u32) !void {
         switch (a.module.form) {
             .binary => |bytes| {
-                var diag: wasm.Diagnostics = .{};
+                var diag: wasm.Diagnostics = .empty;
                 const compiled = wasm.Module.compile(
                     self.gpa,
                     bytes,
@@ -1539,7 +1539,7 @@ const Runner = struct {
     fn cmdAssertUnlinkable(self: *Runner, a: script.AssertModule, line: u32) !void {
         var materialized = try self.materialize(a.module.form, line);
         defer materialized.deinit(self.gpa);
-        var diag: wasm.Diagnostics = .{};
+        var diag: wasm.Diagnostics = .empty;
         const compiled = wasm.Module.compile(
             self.gpa,
             materialized.bytes,
@@ -1550,7 +1550,7 @@ const Runner = struct {
             return error.CommandFailed;
         };
         defer module.deinit();
-        var spawn_diag: wasm.Diagnostics = .{};
+        var spawn_diag: wasm.Diagnostics = .empty;
         const inst = self.spawnNew(&module, &spawn_diag) catch |err| {
             if (isLinkError(err)) return;
             self.fail(line, "assert_unlinkable: expected link error \"{s}\", got {s}", .{

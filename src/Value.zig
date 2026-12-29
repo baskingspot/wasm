@@ -79,8 +79,10 @@ pub const Value = union(enum) {
 pub const max_results = 32;
 
 pub const Results = struct {
-    len: u8 = 0,
-    buf: [max_results]Value = undefined,
+    len: u8,
+    buf: [max_results]Value,
+
+    pub const empty: Results = .{ .len = 0, .buf = undefined };
 
     pub fn slice(self: *const Results) []const Value {
         return self.buf[0..self.len];
@@ -97,6 +99,7 @@ pub const Results = struct {
     }
 };
 
+// ast-grep-ignore: public-struct-field-default -- options: runtime caps keep their defaults.
 pub const Limits = struct {
     fuel: u64 = 10_000_000, // guest instructions remaining
     max_pages: u32 = 256, // linear memory cap, 64 KiB pages
@@ -112,9 +115,11 @@ pub const CompileOptions = struct {
 /// Filled by `Module.compile` and `Instance.spawn` on error. `offset` is an
 /// absolute byte offset in the module bytes; `detail` is a static string.
 pub const Diagnostics = struct {
-    offset: u32 = 0,
-    function: ?u32 = null,
-    detail: ?[]const u8 = null,
+    offset: u32,
+    function: ?u32,
+    detail: ?[]const u8,
+
+    pub const empty: Diagnostics = .{ .offset = 0, .function = null, .detail = null };
 };
 
 /// Decoded resizable limits shared with the binary format layer.
@@ -204,7 +209,7 @@ test "func type equality compares params and results" {
 }
 
 test "results accessors" {
-    var results: Results = .{ .len = 2 };
+    var results: Results = .{ .len = 2, .buf = undefined };
     results.buf[0] = .{ .i32 = 7 };
     results.buf[1] = .{ .f64 = 1.25 };
 
@@ -213,7 +218,7 @@ test "results accessors" {
     try testing.expectEqual(@as(f64, 1.25), results.get(1).f64);
     try testing.expectEqual(@as(u64, 7), results.slice()[0].encode());
 
-    var single: Results = .{ .len = 1 };
+    var single: Results = .{ .len = 1, .buf = undefined };
     single.buf[0] = .{ .funcref = 3 };
     try testing.expectEqual(@as(?FuncRef, 3), single.single().funcref);
     try testing.expectEqual(@as(usize, 1), single.slice().len);

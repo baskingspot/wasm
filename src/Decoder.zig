@@ -286,7 +286,7 @@ fn decodeModule(gpa: Allocator, cur: *Cursor) DecodeError!RawModule {
     var data: std.ArrayList(DataSegment) = .empty;
     errdefer data.deinit(gpa);
 
-    var offsets: SectionOffsets = .{};
+    var offsets: SectionOffsets = .empty;
     var start: ?u32 = null;
     var data_count: ?u32 = null;
     var last_rank: u8 = 0;
@@ -607,6 +607,7 @@ fn parseFuncElem(gpa: Allocator, cur: *Cursor, flags: u32) DecodeError!ElemSegme
     const funcs = try parseFuncIndices(gpa, cur);
     return .{
         .mode = mode,
+        .table_index = 0,
         .offset = offset,
         .elem_type = .funcref,
         .init = .{ .funcs = funcs },
@@ -629,6 +630,7 @@ fn parseExprElem(gpa: Allocator, cur: *Cursor, flags: u32) DecodeError!ElemSegme
     const exprs = try parseExprs(gpa, cur);
     return .{
         .mode = mode,
+        .table_index = 0,
         .offset = offset,
         .elem_type = elem_type,
         .init = .{ .exprs = exprs },
@@ -689,15 +691,13 @@ fn parseDataSection(
                 const bytes = try parseBytes(cur);
                 out.appendAssumeCapacity(.{
                     .mode = .active,
+                    .memory_index = 0,
                     .offset = offset,
                     .bytes = bytes,
                     .offset_bytes = offset.offset,
                 });
             },
-            1 => out.appendAssumeCapacity(.{
-                .mode = .passive,
-                .bytes = try parseBytes(cur),
-            }),
+            1 => out.appendAssumeCapacity(.init(.passive, try parseBytes(cur))),
             2 => {
                 const memory_index = try cur.readU32();
                 const offset = try parseConstExpr(cur);
@@ -1490,7 +1490,7 @@ test "custom sections are skipped and may appear anywhere" {
 }
 
 test "diagnostics record the failing offset and error name" {
-    var diag: Diagnostics = .{ .offset = 7, .function = 3 };
+    var diag: Diagnostics = .{ .offset = 7, .function = 3, .detail = null };
     const bytes = header ++ "\x01\x02\x00\x00";
     try testing.expectError(error.TrailingBytes, decode(testing.allocator, bytes, &diag));
     try testing.expectEqual(@as(u32, 11), diag.offset);

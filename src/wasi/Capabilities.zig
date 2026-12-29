@@ -260,7 +260,7 @@ test "addPreopen copies the path and assigns fds from 3" {
     defer caps.deinit();
 
     var path_buf = [_]u8{ 'w', 'o', 'r', 'k' };
-    try caps.addPreopen(&path_buf, .{ .read = true });
+    try caps.addPreopen(&path_buf, .{ .read = true, .write = false });
     path_buf[0] = 'X';
     try caps.addPreopen("/tmp/data", .{ .read = true, .write = true });
 
@@ -365,8 +365,8 @@ test "fd allocation reuses closed slots and renumber moves entries" {
     var caps: Capabilities = try .init(testing.allocator);
     defer caps.deinit();
 
-    try caps.addPreopen("/a", .{ .read = true });
-    try caps.addPreopen("/b", .{ .read = true });
+    try caps.addPreopen("/a", .{ .read = true, .write = false });
+    try caps.addPreopen("/b", .{ .read = true, .write = false });
 
     try testing.expect(caps.closeFd(3));
     try testing.expect(caps.fdAt(3) == null);
@@ -393,7 +393,7 @@ test "fd allocation reuses closed slots and renumber moves entries" {
 test "renumberFd rejects out-of-range and overflow targets" {
     var caps: Capabilities = try .init(testing.allocator);
     defer caps.deinit();
-    try caps.addPreopen("/a", .{ .read = true });
+    try caps.addPreopen("/a", .{ .read = true, .write = false });
 
     try testing.expectError(error.BadFd, caps.renumberFd(0, 0xFFFF_FFFF));
     try testing.expectError(error.BadFd, caps.renumberFd(0, std.math.maxInt(u32)));

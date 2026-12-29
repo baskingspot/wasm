@@ -225,7 +225,7 @@ fn readModuleFile(ctx: *Ctx, path: []const u8) !?[]const u8 {
 }
 
 fn compileModule(ctx: *Ctx, bytes: []const u8) !?wasm.Module {
-    var diag: wasm.Diagnostics = .{};
+    var diag: wasm.Diagnostics = .empty;
     return wasm.Module.compile(ctx.gpa, bytes, .{ .diagnostics = &diag }) catch |err| {
         try printDiagnostic(ctx, "compile", err, &diag);
         return null;
@@ -349,7 +349,7 @@ fn runModule(ctx: *Ctx, opts: *const Options) !u8 {
     var preview: wasi.Preview1 = .init(&caps);
     const imports = preview.imports();
 
-    var diag: wasm.Diagnostics = .{};
+    var diag: wasm.Diagnostics = .empty;
     var inst: wasm.Instance = wasm.Instance.spawn(ctx.gpa, &module, .{
         .imports = imports,
         .limits = opts.limits,
@@ -453,7 +453,7 @@ fn callExport(ctx: *Ctx, opts: *const Options) !u8 {
         .context = @ptrCast(&printer),
     }};
 
-    var diag: wasm.Diagnostics = .{};
+    var diag: wasm.Diagnostics = .empty;
     var inst: wasm.Instance = wasm.Instance.spawn(ctx.gpa, &module, .{
         .imports = &imports,
         .limits = opts.limits,

@@ -22,12 +22,14 @@ pub const Trap = error{
 /// `function` is the instance function index space; `offset` is the absolute
 /// byte offset in the module bytes of the trapping instruction.
 pub const TrapInfo = struct {
-    function: u32 = 0,
-    offset: u32 = 0,
+    function: u32,
+    offset: u32,
+
+    pub const zero: TrapInfo = .{ .function = 0, .offset = 0 };
 };
 
 test "trap info defaults and trap membership" {
-    const info: TrapInfo = .{};
+    const info: TrapInfo = .zero;
     try testing.expectEqual(@as(u32, 0), info.function);
     try testing.expectEqual(@as(u32, 0), info.offset);
 

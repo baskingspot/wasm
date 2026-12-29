@@ -1003,7 +1003,7 @@ fn buildCorpus(arena: std.mem.Allocator, seed: u64) !Corpus {
 fn validateSeeds(gpa: std.mem.Allocator, valid: []const Seed) !bool {
     var all_ok = true;
     for (valid) |entry| {
-        var diag: wasm.Diagnostics = .{};
+        var diag: wasm.Diagnostics = .empty;
         const compiled = wasm.Module.compile(gpa, entry.bytes, .{ .diagnostics = &diag });
         if (compiled) |module_value| {
             var module = module_value;
@@ -1507,7 +1507,7 @@ const Outcome = struct {
 
 fn runOnce(gpa: std.mem.Allocator, bytes: []const u8) !Outcome {
     var outcome: Outcome = .{};
-    var diag: wasm.Diagnostics = .{};
+    var diag: wasm.Diagnostics = .empty;
     var module = wasm.Module.compile(gpa, bytes, .{ .diagnostics = &diag }) catch |err| {
         outcome.compile_err = err;
         return outcome;
@@ -1518,7 +1518,7 @@ fn runOnce(gpa: std.mem.Allocator, bytes: []const u8) !Outcome {
     var bundle = try buildImports(gpa, &module);
     defer bundle.deinit();
 
-    var spawn_diag: wasm.Diagnostics = .{};
+    var spawn_diag: wasm.Diagnostics = .empty;
     var instance = wasm.Instance.spawn(gpa, &module, .{
         .limits = fuzz_limits,
         .imports = bundle.imports,

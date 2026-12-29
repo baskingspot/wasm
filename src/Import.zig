@@ -36,6 +36,7 @@ global: ?*Global = null,
 memory: ?*Memory = null,
 table: ?*Table = null,
 
+// ast-grep-ignore: public-struct-field-default -- options: spawn knobs keep their defaults.
 pub const SpawnOptions = struct {
     limits: Limits = .{},
     imports: Imports = &.{},

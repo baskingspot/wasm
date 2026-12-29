@@ -5,6 +5,8 @@
 //! little-endian.
 
 const std = @import("std");
+const assert = std.debug.assert;
+const testing = std.testing;
 
 // ---------------------------------------------------------------------------
 // Scalar typedefs (wasm32 sizes)
@@ -381,16 +383,16 @@ pub const eventfdreadwrite_t = EventFdReadwrite;
 pub const event_t = Event;
 
 comptime {
-    std.debug.assert(@sizeOf(Iovec) == 8);
-    std.debug.assert(@sizeOf(Ciovec) == 8);
-    std.debug.assert(@sizeOf(Fdstat) == 24);
-    std.debug.assert(@sizeOf(Filestat) == 64);
-    std.debug.assert(@sizeOf(Prestat) == 8);
-    std.debug.assert(@sizeOf(Dirent) == 24);
-    std.debug.assert(@sizeOf(SubscriptionClock) == 32);
-    std.debug.assert(@sizeOf(Subscription) == 48);
-    std.debug.assert(@sizeOf(EventFdReadwrite) == 16);
-    std.debug.assert(@sizeOf(Event) == 32);
+    assert(@sizeOf(Iovec) == 8);
+    assert(@sizeOf(Ciovec) == 8);
+    assert(@sizeOf(Fdstat) == 24);
+    assert(@sizeOf(Filestat) == 64);
+    assert(@sizeOf(Prestat) == 8);
+    assert(@sizeOf(Dirent) == 24);
+    assert(@sizeOf(SubscriptionClock) == 32);
+    assert(@sizeOf(Subscription) == 48);
+    assert(@sizeOf(EventFdReadwrite) == 16);
+    assert(@sizeOf(Event) == 32);
 }
 
 // ---------------------------------------------------------------------------
@@ -670,172 +672,172 @@ pub const funcs: []const FuncSig = &.{
 // ---------------------------------------------------------------------------
 
 test "struct sizes" {
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Iovec));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Ciovec));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Fdstat));
-    try std.testing.expectEqual(@as(usize, 64), @sizeOf(Filestat));
-    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Prestat));
-    try std.testing.expectEqual(@as(usize, 24), @sizeOf(Dirent));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(SubscriptionClock));
-    try std.testing.expectEqual(@as(usize, 48), @sizeOf(Subscription));
-    try std.testing.expectEqual(@as(usize, 16), @sizeOf(EventFdReadwrite));
-    try std.testing.expectEqual(@as(usize, 32), @sizeOf(Event));
+    try testing.expectEqual(@as(usize, 8), @sizeOf(Iovec));
+    try testing.expectEqual(@as(usize, 8), @sizeOf(Ciovec));
+    try testing.expectEqual(@as(usize, 24), @sizeOf(Fdstat));
+    try testing.expectEqual(@as(usize, 64), @sizeOf(Filestat));
+    try testing.expectEqual(@as(usize, 8), @sizeOf(Prestat));
+    try testing.expectEqual(@as(usize, 24), @sizeOf(Dirent));
+    try testing.expectEqual(@as(usize, 32), @sizeOf(SubscriptionClock));
+    try testing.expectEqual(@as(usize, 48), @sizeOf(Subscription));
+    try testing.expectEqual(@as(usize, 16), @sizeOf(EventFdReadwrite));
+    try testing.expectEqual(@as(usize, 32), @sizeOf(Event));
 }
 
 test "struct offsets" {
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Fdstat, "filetype"));
-    try std.testing.expectEqual(@as(usize, 2), @offsetOf(Fdstat, "flags"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Fdstat, "rights_base"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Fdstat, "rights_inheriting"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Fdstat, "filetype"));
+    try testing.expectEqual(@as(usize, 2), @offsetOf(Fdstat, "flags"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Fdstat, "rights_base"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Fdstat, "rights_inheriting"));
 
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Filestat, "dev"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Filestat, "ino"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Filestat, "filetype"));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(Filestat, "nlink"));
-    try std.testing.expectEqual(@as(usize, 32), @offsetOf(Filestat, "size"));
-    try std.testing.expectEqual(@as(usize, 40), @offsetOf(Filestat, "atim"));
-    try std.testing.expectEqual(@as(usize, 48), @offsetOf(Filestat, "mtim"));
-    try std.testing.expectEqual(@as(usize, 56), @offsetOf(Filestat, "ctim"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Filestat, "dev"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Filestat, "ino"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Filestat, "filetype"));
+    try testing.expectEqual(@as(usize, 24), @offsetOf(Filestat, "nlink"));
+    try testing.expectEqual(@as(usize, 32), @offsetOf(Filestat, "size"));
+    try testing.expectEqual(@as(usize, 40), @offsetOf(Filestat, "atim"));
+    try testing.expectEqual(@as(usize, 48), @offsetOf(Filestat, "mtim"));
+    try testing.expectEqual(@as(usize, 56), @offsetOf(Filestat, "ctim"));
 
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Prestat, "tag"));
-    try std.testing.expectEqual(@as(usize, 4), @offsetOf(Prestat, "name_len"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Prestat, "tag"));
+    try testing.expectEqual(@as(usize, 4), @offsetOf(Prestat, "name_len"));
 
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Dirent, "next"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Dirent, "ino"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Dirent, "namlen"));
-    try std.testing.expectEqual(@as(usize, 20), @offsetOf(Dirent, "filetype"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Dirent, "next"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Dirent, "ino"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Dirent, "namlen"));
+    try testing.expectEqual(@as(usize, 20), @offsetOf(Dirent, "filetype"));
 
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Subscription, "userdata"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Subscription, "tag"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Subscription, "u"));
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(SubscriptionClock, "id"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(SubscriptionClock, "timeout"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(SubscriptionClock, "precision"));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(SubscriptionClock, "flags"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Subscription, "userdata"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Subscription, "tag"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Subscription, "u"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(SubscriptionClock, "id"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(SubscriptionClock, "timeout"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(SubscriptionClock, "precision"));
+    try testing.expectEqual(@as(usize, 24), @offsetOf(SubscriptionClock, "flags"));
 
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(Event, "userdata"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(Event, "error"));
-    try std.testing.expectEqual(@as(usize, 10), @offsetOf(Event, "type"));
-    try std.testing.expectEqual(@as(usize, 16), @offsetOf(Event, "fd_readwrite"));
-    try std.testing.expectEqual(@as(usize, 0), @offsetOf(EventFdReadwrite, "nbytes"));
-    try std.testing.expectEqual(@as(usize, 8), @offsetOf(EventFdReadwrite, "flags"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(Event, "userdata"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(Event, "error"));
+    try testing.expectEqual(@as(usize, 10), @offsetOf(Event, "type"));
+    try testing.expectEqual(@as(usize, 16), @offsetOf(Event, "fd_readwrite"));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(EventFdReadwrite, "nbytes"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(EventFdReadwrite, "flags"));
 }
 
 test "errno values" {
-    try std.testing.expectEqual(@as(usize, 2), @sizeOf(errno_t));
-    try std.testing.expectEqual(@as(u16, 0), @backingInt(Errno.SUCCESS));
-    try std.testing.expectEqual(@as(u16, 1), @backingInt(Errno.@"2BIG"));
-    try std.testing.expectEqual(@as(u16, 6), @backingInt(Errno.AGAIN));
-    try std.testing.expectEqual(@as(u16, 8), @backingInt(Errno.BADF));
-    try std.testing.expectEqual(@as(u16, 20), @backingInt(Errno.EXIST));
-    try std.testing.expectEqual(@as(u16, 28), @backingInt(Errno.INVAL));
-    try std.testing.expectEqual(@as(u16, 31), @backingInt(Errno.ISDIR));
-    try std.testing.expectEqual(@as(u16, 44), @backingInt(Errno.NOENT));
-    try std.testing.expectEqual(@as(u16, 48), @backingInt(Errno.NOMEM));
-    try std.testing.expectEqual(@as(u16, 58), @backingInt(Errno.OPNOTSUPP));
-    try std.testing.expectEqual(@as(u16, 58), ERRNO_NOTSUP);
-    try std.testing.expectEqual(@as(u16, 76), @backingInt(Errno.NOTCAPABLE));
+    try testing.expectEqual(@as(usize, 2), @sizeOf(errno_t));
+    try testing.expectEqual(@as(u16, 0), @backingInt(Errno.SUCCESS));
+    try testing.expectEqual(@as(u16, 1), @backingInt(Errno.@"2BIG"));
+    try testing.expectEqual(@as(u16, 6), @backingInt(Errno.AGAIN));
+    try testing.expectEqual(@as(u16, 8), @backingInt(Errno.BADF));
+    try testing.expectEqual(@as(u16, 20), @backingInt(Errno.EXIST));
+    try testing.expectEqual(@as(u16, 28), @backingInt(Errno.INVAL));
+    try testing.expectEqual(@as(u16, 31), @backingInt(Errno.ISDIR));
+    try testing.expectEqual(@as(u16, 44), @backingInt(Errno.NOENT));
+    try testing.expectEqual(@as(u16, 48), @backingInt(Errno.NOMEM));
+    try testing.expectEqual(@as(u16, 58), @backingInt(Errno.OPNOTSUPP));
+    try testing.expectEqual(@as(u16, 58), ERRNO_NOTSUP);
+    try testing.expectEqual(@as(u16, 76), @backingInt(Errno.NOTCAPABLE));
 }
 
 test "rights values" {
-    try std.testing.expectEqual(@as(u64, 1), RIGHTS_FD_DATASYNC);
-    try std.testing.expectEqual(@as(u64, 2), RIGHTS_FD_READ);
-    try std.testing.expectEqual(@as(u64, 4), RIGHTS_FD_SEEK);
-    try std.testing.expectEqual(@as(u64, 8), RIGHTS_FD_FDSTAT_SET_FLAGS);
-    try std.testing.expectEqual(@as(u64, 16), RIGHTS_FD_SYNC);
-    try std.testing.expectEqual(@as(u64, 32), RIGHTS_FD_TELL);
-    try std.testing.expectEqual(@as(u64, 64), RIGHTS_FD_WRITE);
-    try std.testing.expectEqual(@as(u64, 8192), RIGHTS_PATH_OPEN);
-    try std.testing.expectEqual(@as(u64, 16384), RIGHTS_FD_READDIR);
-    try std.testing.expectEqual(@as(u64, 134217728), RIGHTS_POLL_FD_READWRITE);
-    try std.testing.expectEqual(@as(u64, 268435456), RIGHTS_SOCK_SHUTDOWN);
-    try std.testing.expectEqual(@as(u64, 536870912), RIGHTS_SOCK_ACCEPT);
+    try testing.expectEqual(@as(u64, 1), RIGHTS_FD_DATASYNC);
+    try testing.expectEqual(@as(u64, 2), RIGHTS_FD_READ);
+    try testing.expectEqual(@as(u64, 4), RIGHTS_FD_SEEK);
+    try testing.expectEqual(@as(u64, 8), RIGHTS_FD_FDSTAT_SET_FLAGS);
+    try testing.expectEqual(@as(u64, 16), RIGHTS_FD_SYNC);
+    try testing.expectEqual(@as(u64, 32), RIGHTS_FD_TELL);
+    try testing.expectEqual(@as(u64, 64), RIGHTS_FD_WRITE);
+    try testing.expectEqual(@as(u64, 8192), RIGHTS_PATH_OPEN);
+    try testing.expectEqual(@as(u64, 16384), RIGHTS_FD_READDIR);
+    try testing.expectEqual(@as(u64, 134217728), RIGHTS_POLL_FD_READWRITE);
+    try testing.expectEqual(@as(u64, 268435456), RIGHTS_SOCK_SHUTDOWN);
+    try testing.expectEqual(@as(u64, 536870912), RIGHTS_SOCK_ACCEPT);
 }
 
 test "flag and enum values" {
-    try std.testing.expectEqual(@as(u16, 1), FDFLAGS_APPEND);
-    try std.testing.expectEqual(@as(u16, 16), FDFLAGS_SYNC);
-    try std.testing.expectEqual(@as(u16, 1), OFLAGS_CREAT);
-    try std.testing.expectEqual(@as(u16, 8), OFLAGS_TRUNC);
-    try std.testing.expectEqual(@as(u32, 1), LOOKUPFLAGS_SYMLINK_FOLLOW);
-    try std.testing.expectEqual(@as(u16, 1), FSTFLAGS_ATIM);
-    try std.testing.expectEqual(@as(u16, 8), FSTFLAGS_MTIM_NOW);
-    try std.testing.expectEqual(@as(u8, 0), @backingInt(whence_t.SET));
-    try std.testing.expectEqual(@as(u8, 2), @backingInt(whence_t.END));
-    try std.testing.expectEqual(@as(u32, 3), @backingInt(clockid_t.THREAD_CPUTIME_ID));
-    try std.testing.expectEqual(@as(u8, 5), @backingInt(advice_t.NOREUSE));
-    try std.testing.expectEqual(@as(u8, 0), @backingInt(preopentype_t.DIR));
-    try std.testing.expectEqual(@as(u8, 2), @backingInt(eventtype_t.FD_WRITE));
-    try std.testing.expectEqual(@as(u8, 7), @backingInt(filetype_t.SYMBOLIC_LINK));
-    try std.testing.expectEqual(@as(u16, 1), EVENT_FD_READWRITE_HANGUP);
-    try std.testing.expectEqual(@as(u16, 1), SUBSCRIPTION_CLOCK_ABSTIME);
-    try std.testing.expectEqual(@as(u16, 1), RIFLAGS_RECV_PEEK);
-    try std.testing.expectEqual(@as(u16, 2), RIFLAGS_RECV_WAITALL);
-    try std.testing.expectEqual(@as(u16, 1), ROFLAGS_RECV_DATA_TRUNCATED);
-    try std.testing.expectEqual(@as(u8, 1), SDFLAGS_RD);
-    try std.testing.expectEqual(@as(u8, 2), SDFLAGS_WR);
+    try testing.expectEqual(@as(u16, 1), FDFLAGS_APPEND);
+    try testing.expectEqual(@as(u16, 16), FDFLAGS_SYNC);
+    try testing.expectEqual(@as(u16, 1), OFLAGS_CREAT);
+    try testing.expectEqual(@as(u16, 8), OFLAGS_TRUNC);
+    try testing.expectEqual(@as(u32, 1), LOOKUPFLAGS_SYMLINK_FOLLOW);
+    try testing.expectEqual(@as(u16, 1), FSTFLAGS_ATIM);
+    try testing.expectEqual(@as(u16, 8), FSTFLAGS_MTIM_NOW);
+    try testing.expectEqual(@as(u8, 0), @backingInt(whence_t.SET));
+    try testing.expectEqual(@as(u8, 2), @backingInt(whence_t.END));
+    try testing.expectEqual(@as(u32, 3), @backingInt(clockid_t.THREAD_CPUTIME_ID));
+    try testing.expectEqual(@as(u8, 5), @backingInt(advice_t.NOREUSE));
+    try testing.expectEqual(@as(u8, 0), @backingInt(preopentype_t.DIR));
+    try testing.expectEqual(@as(u8, 2), @backingInt(eventtype_t.FD_WRITE));
+    try testing.expectEqual(@as(u8, 7), @backingInt(filetype_t.SYMBOLIC_LINK));
+    try testing.expectEqual(@as(u16, 1), EVENT_FD_READWRITE_HANGUP);
+    try testing.expectEqual(@as(u16, 1), SUBSCRIPTION_CLOCK_ABSTIME);
+    try testing.expectEqual(@as(u16, 1), RIFLAGS_RECV_PEEK);
+    try testing.expectEqual(@as(u16, 2), RIFLAGS_RECV_WAITALL);
+    try testing.expectEqual(@as(u16, 1), ROFLAGS_RECV_DATA_TRUNCATED);
+    try testing.expectEqual(@as(u8, 1), SDFLAGS_RD);
+    try testing.expectEqual(@as(u8, 2), SDFLAGS_WR);
 }
 
 test "function signature table" {
-    try std.testing.expectEqual(@as(usize, 45), funcs.len);
+    try testing.expectEqual(@as(usize, 45), funcs.len);
 
     for (funcs) |f| {
         if (std.mem.eql(u8, f.name, "proc_exit")) {
-            try std.testing.expectEqual(@as(usize, 0), f.results.len);
-            try std.testing.expectEqual(@as(usize, 1), f.params.len);
-            try std.testing.expectEqual(Val.i32, f.params[0]);
+            try testing.expectEqual(@as(usize, 0), f.results.len);
+            try testing.expectEqual(@as(usize, 1), f.params.len);
+            try testing.expectEqual(Val.i32, f.params[0]);
         } else {
-            try std.testing.expectEqual(@as(usize, 1), f.results.len);
-            try std.testing.expectEqual(Val.i32, f.results[0]);
+            try testing.expectEqual(@as(usize, 1), f.results.len);
+            try testing.expectEqual(Val.i32, f.results[0]);
         }
     }
 
     // Names must be unique.
     for (funcs, 0..) |a, i| {
         for (funcs[i + 1 ..]) |b| {
-            try std.testing.expect(!std.mem.eql(u8, a.name, b.name));
+            try testing.expect(!std.mem.eql(u8, a.name, b.name));
         }
     }
 
     // Spot-check signatures with 64-bit parameters.
     const clock_time_get = funcs[3];
-    try std.testing.expectEqualStrings("clock_time_get", clock_time_get.name);
-    try std.testing.expectEqualSlices(Val, &.{ .i32, .i64, .i32 }, clock_time_get.params);
+    try testing.expectEqualStrings("clock_time_get", clock_time_get.name);
+    try testing.expectEqualSlices(Val, &.{ .i32, .i64, .i32 }, clock_time_get.params);
 
     const path_open = funcs[31];
-    try std.testing.expectEqualStrings("path_open", path_open.name);
+    try testing.expectEqualStrings("path_open", path_open.name);
     const path_open_params = [_]Val{
         .i32, .i32, .i32, .i32, .i32, .i64, .i64, .i32, .i32,
     };
-    try std.testing.expectEqualSlices(Val, &path_open_params, path_open.params);
+    try testing.expectEqualSlices(Val, &path_open_params, path_open.params);
 
     const proc_exit = funcs[38];
-    try std.testing.expectEqualStrings("proc_exit", proc_exit.name);
-    try std.testing.expectEqual(@as(usize, 0), proc_exit.results.len);
+    try testing.expectEqualStrings("proc_exit", proc_exit.name);
+    try testing.expectEqual(@as(usize, 0), proc_exit.results.len);
 
     const sched_yield = funcs[40];
-    try std.testing.expectEqualStrings("sched_yield", sched_yield.name);
-    try std.testing.expectEqual(@as(usize, 0), sched_yield.params.len);
+    try testing.expectEqualStrings("sched_yield", sched_yield.name);
+    try testing.expectEqual(@as(usize, 0), sched_yield.params.len);
 }
 
 test "little-endian scalar round trips" {
     var buf: [8]u8 = undefined;
 
     writeU16(buf[0..], 0x1234);
-    try std.testing.expectEqualSlices(u8, &.{ 0x34, 0x12 }, buf[0..2]);
-    try std.testing.expectEqual(@as(u16, 0x1234), readU16(buf[0..2]));
+    try testing.expectEqualSlices(u8, &.{ 0x34, 0x12 }, buf[0..2]);
+    try testing.expectEqual(@as(u16, 0x1234), readU16(buf[0..2]));
 
     writeU32(buf[0..], 0x01020304);
-    try std.testing.expectEqualSlices(u8, &.{ 0x04, 0x03, 0x02, 0x01 }, buf[0..4]);
-    try std.testing.expectEqual(@as(u32, 0x01020304), readU32(buf[0..4]));
+    try testing.expectEqualSlices(u8, &.{ 0x04, 0x03, 0x02, 0x01 }, buf[0..4]);
+    try testing.expectEqual(@as(u32, 0x01020304), readU32(buf[0..4]));
 
     writeU64(buf[0..], 0x0102030405060708);
-    try std.testing.expectEqualSlices(
+    try testing.expectEqualSlices(
         u8,
         &.{ 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01 },
         buf[0..8],
     );
-    try std.testing.expectEqual(@as(u64, 0x0102030405060708), readU64(buf[0..8]));
+    try testing.expectEqual(@as(u64, 0x0102030405060708), readU64(buf[0..8]));
 }
 
 test "iovec round trip" {
@@ -843,14 +845,14 @@ test "iovec round trip" {
     const value: Iovec = .{ .ptr = 0xdeadbeef, .len = 0x11223344 };
     encodeIovec(buf[0..], value);
     const decoded = decodeIovec(buf[0..]);
-    try std.testing.expectEqual(value.ptr, decoded.ptr);
-    try std.testing.expectEqual(value.len, decoded.len);
+    try testing.expectEqual(value.ptr, decoded.ptr);
+    try testing.expectEqual(value.len, decoded.len);
 
     const cvalue: Ciovec = .{ .ptr = 0x01020304, .len = 0x05060708 };
     encodeCiovec(buf[0..], cvalue);
     const cdecoded = decodeCiovec(buf[0..]);
-    try std.testing.expectEqual(cvalue.ptr, cdecoded.ptr);
-    try std.testing.expectEqual(cvalue.len, cdecoded.len);
+    try testing.expectEqual(cvalue.ptr, cdecoded.ptr);
+    try testing.expectEqual(cvalue.len, cdecoded.len);
 }
 
 test "fdstat round trip" {
@@ -862,16 +864,16 @@ test "fdstat round trip" {
         .rights_inheriting = RIGHTS_SOCK_ACCEPT,
     };
     encodeFdstat(buf[0..], value);
-    try std.testing.expectEqual(@as(u8, 4), buf[0]);
-    try std.testing.expectEqual(@as(u8, 0), buf[1]);
-    try std.testing.expectEqual(@as(u8, 5), buf[2]);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, buf[4..8]);
+    try testing.expectEqual(@as(u8, 4), buf[0]);
+    try testing.expectEqual(@as(u8, 0), buf[1]);
+    try testing.expectEqual(@as(u8, 5), buf[2]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, buf[4..8]);
 
     const decoded = decodeFdstat(buf[0..]);
-    try std.testing.expectEqual(value.filetype, decoded.filetype);
-    try std.testing.expectEqual(value.flags, decoded.flags);
-    try std.testing.expectEqual(value.rights_base, decoded.rights_base);
-    try std.testing.expectEqual(value.rights_inheriting, decoded.rights_inheriting);
+    try testing.expectEqual(value.filetype, decoded.filetype);
+    try testing.expectEqual(value.flags, decoded.flags);
+    try testing.expectEqual(value.rights_base, decoded.rights_base);
+    try testing.expectEqual(value.rights_inheriting, decoded.rights_inheriting);
 }
 
 test "filestat round trip" {
@@ -887,28 +889,28 @@ test "filestat round trip" {
         .ctim = 333,
     };
     encodeFilestat(buf[0..], value);
-    try std.testing.expectEqual(@as(u8, 3), buf[16]);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0 }, buf[17..24]);
+    try testing.expectEqual(@as(u8, 3), buf[16]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0 }, buf[17..24]);
 
     const decoded = decodeFilestat(buf[0..]);
-    try std.testing.expectEqual(value.dev, decoded.dev);
-    try std.testing.expectEqual(value.ino, decoded.ino);
-    try std.testing.expectEqual(value.filetype, decoded.filetype);
-    try std.testing.expectEqual(value.nlink, decoded.nlink);
-    try std.testing.expectEqual(value.size, decoded.size);
-    try std.testing.expectEqual(value.atim, decoded.atim);
-    try std.testing.expectEqual(value.mtim, decoded.mtim);
-    try std.testing.expectEqual(value.ctim, decoded.ctim);
+    try testing.expectEqual(value.dev, decoded.dev);
+    try testing.expectEqual(value.ino, decoded.ino);
+    try testing.expectEqual(value.filetype, decoded.filetype);
+    try testing.expectEqual(value.nlink, decoded.nlink);
+    try testing.expectEqual(value.size, decoded.size);
+    try testing.expectEqual(value.atim, decoded.atim);
+    try testing.expectEqual(value.mtim, decoded.mtim);
+    try testing.expectEqual(value.ctim, decoded.ctim);
 }
 
 test "prestat and dirent round trips" {
     var pre_buf: [8]u8 = undefined;
     const pre: Prestat = .{ .tag = PREOPENTYPE_DIR, .name_len = 12 };
     encodePrestat(pre_buf[0..], pre);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, pre_buf[1..4]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, pre_buf[1..4]);
     const pre_decoded = decodePrestat(pre_buf[0..]);
-    try std.testing.expectEqual(pre.tag, pre_decoded.tag);
-    try std.testing.expectEqual(pre.name_len, pre_decoded.name_len);
+    try testing.expectEqual(pre.tag, pre_decoded.tag);
+    try testing.expectEqual(pre.name_len, pre_decoded.name_len);
 
     var dir_buf: [24]u8 = undefined;
     const dir: Dirent = .{
@@ -918,13 +920,13 @@ test "prestat and dirent round trips" {
         .filetype = FILETYPE_REGULAR_FILE,
     };
     encodeDirent(dir_buf[0..], dir);
-    try std.testing.expectEqual(@as(u8, 4), dir_buf[20]);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, dir_buf[21..24]);
+    try testing.expectEqual(@as(u8, 4), dir_buf[20]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, dir_buf[21..24]);
     const dir_decoded = decodeDirent(dir_buf[0..]);
-    try std.testing.expectEqual(dir.next, dir_decoded.next);
-    try std.testing.expectEqual(dir.ino, dir_decoded.ino);
-    try std.testing.expectEqual(dir.namlen, dir_decoded.namlen);
-    try std.testing.expectEqual(dir.filetype, dir_decoded.filetype);
+    try testing.expectEqual(dir.next, dir_decoded.next);
+    try testing.expectEqual(dir.ino, dir_decoded.ino);
+    try testing.expectEqual(dir.namlen, dir_decoded.namlen);
+    try testing.expectEqual(dir.filetype, dir_decoded.filetype);
 }
 
 test "subscription round trips" {
@@ -941,15 +943,15 @@ test "subscription round trips" {
         } },
     };
     encodeSubscription(buf[0..], clock_sub);
-    try std.testing.expectEqual(@as(u8, EVENTTYPE_CLOCK), buf[8]);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0 }, buf[9..16]);
+    try testing.expectEqual(@as(u8, EVENTTYPE_CLOCK), buf[8]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0 }, buf[9..16]);
     const decoded_clock = decodeSubscription(buf[0..]);
-    try std.testing.expectEqual(clock_sub.userdata, decoded_clock.userdata);
-    try std.testing.expectEqual(clock_sub.tag, decoded_clock.tag);
-    try std.testing.expectEqual(clock_sub.u.clock.id, decoded_clock.u.clock.id);
-    try std.testing.expectEqual(clock_sub.u.clock.timeout, decoded_clock.u.clock.timeout);
-    try std.testing.expectEqual(clock_sub.u.clock.precision, decoded_clock.u.clock.precision);
-    try std.testing.expectEqual(clock_sub.u.clock.flags, decoded_clock.u.clock.flags);
+    try testing.expectEqual(clock_sub.userdata, decoded_clock.userdata);
+    try testing.expectEqual(clock_sub.tag, decoded_clock.tag);
+    try testing.expectEqual(clock_sub.u.clock.id, decoded_clock.u.clock.id);
+    try testing.expectEqual(clock_sub.u.clock.timeout, decoded_clock.u.clock.timeout);
+    try testing.expectEqual(clock_sub.u.clock.precision, decoded_clock.u.clock.precision);
+    try testing.expectEqual(clock_sub.u.clock.flags, decoded_clock.u.clock.flags);
 
     const fd_sub: Subscription = .{
         .userdata = 42,
@@ -958,9 +960,9 @@ test "subscription round trips" {
     };
     encodeSubscription(buf[0..], fd_sub);
     const decoded_fd = decodeSubscription(buf[0..]);
-    try std.testing.expectEqual(fd_sub.userdata, decoded_fd.userdata);
-    try std.testing.expectEqual(fd_sub.tag, decoded_fd.tag);
-    try std.testing.expectEqual(fd_sub.u.fd_readwrite.fd, decoded_fd.u.fd_readwrite.fd);
+    try testing.expectEqual(fd_sub.userdata, decoded_fd.userdata);
+    try testing.expectEqual(fd_sub.tag, decoded_fd.tag);
+    try testing.expectEqual(fd_sub.u.fd_readwrite.fd, decoded_fd.u.fd_readwrite.fd);
 }
 
 test "event round trip" {
@@ -975,15 +977,15 @@ test "event round trip" {
         },
     };
     encodeEvent(buf[0..], value);
-    try std.testing.expectEqual(@as(u16, @backingInt(Errno.TIMEDOUT)), readU16(buf[8..10]));
-    try std.testing.expectEqual(@as(u8, EVENTTYPE_FD_READ), buf[10]);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0 }, buf[11..16]);
-    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0 }, buf[26..32]);
+    try testing.expectEqual(@as(u16, @backingInt(Errno.TIMEDOUT)), readU16(buf[8..10]));
+    try testing.expectEqual(@as(u8, EVENTTYPE_FD_READ), buf[10]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0 }, buf[11..16]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0 }, buf[26..32]);
 
     const decoded = decodeEvent(buf[0..]);
-    try std.testing.expectEqual(value.userdata, decoded.userdata);
-    try std.testing.expectEqual(value.@"error", decoded.@"error");
-    try std.testing.expectEqual(value.type, decoded.type);
-    try std.testing.expectEqual(value.fd_readwrite.nbytes, decoded.fd_readwrite.nbytes);
-    try std.testing.expectEqual(value.fd_readwrite.flags, decoded.fd_readwrite.flags);
+    try testing.expectEqual(value.userdata, decoded.userdata);
+    try testing.expectEqual(value.@"error", decoded.@"error");
+    try testing.expectEqual(value.type, decoded.type);
+    try testing.expectEqual(value.fd_readwrite.nbytes, decoded.fd_readwrite.nbytes);
+    try testing.expectEqual(value.fd_readwrite.flags, decoded.fd_readwrite.flags);
 }

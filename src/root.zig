@@ -2,6 +2,7 @@
 //! host.
 
 const std = @import("std");
+const testing = std.testing;
 
 const call = @import("Call.zig");
 const decoder = @import("Decoder.zig");
@@ -43,5 +44,5 @@ pub const Valtype = values.Valtype;
 pub const Value = values.Value;
 
 test {
-    std.testing.refAllDecls(@This());
+    testing.refAllDecls(@This());
 }

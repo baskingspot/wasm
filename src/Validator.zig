@@ -2024,7 +2024,7 @@ fn emptyRaw() RawModule.RawModule {
         .data = &.{},
         .data_count = null,
         .import_func_count = 0,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
 }
 
@@ -2288,8 +2288,11 @@ test "constant expression ref.func requires declaration and mutable import rejec
     const codes = [_]RawModule.CodeEntry{testCode("\x0b")};
     const elems = [_]RawModule.ElemSegment{.{
         .mode = .declarative,
+        .table_index = 0,
+        .offset = null,
         .elem_type = .funcref,
         .init = .{ .funcs = &.{0} },
+        .offset_bytes = 0,
     }};
     const gdefs = [_]RawModule.GlobalDef{.{
         .type = .{ .valtype = .funcref, .mutable = false },
@@ -2473,12 +2476,14 @@ test "element and data segments" {
         .offset = constExpr("\x41\x00\x0b"),
         .elem_type = .funcref,
         .init = .{ .funcs = &.{0} },
+        .offset_bytes = 0,
     }};
     const data = [_]RawModule.DataSegment{.{
         .mode = .active,
         .memory_index = 0,
         .offset = constExpr("\x41\x00\x0b"),
         .bytes = "hi",
+        .offset_bytes = 0,
     }};
     raw.types = &types;
     raw.func_type_indices = &funcs;
@@ -2504,6 +2509,7 @@ test "element and data segments" {
         .offset = constExpr("\x42\x00\x0b"),
         .elem_type = .funcref,
         .init = .{ .funcs = &.{0} },
+        .offset_bytes = 0,
     }};
     raw.elements = &elems_bad;
     try testing.expectError(error.TypeMismatch, validate(arena, &raw, null));
@@ -2515,6 +2521,7 @@ test "element and data segments" {
         .offset = constExpr("\x41\x00\x0b"),
         .elem_type = .funcref,
         .init = .{ .funcs = &.{0} },
+        .offset_bytes = 0,
     }};
     raw.elements = &elems_tab;
     try testing.expectError(error.UnknownTable, validate(arena, &raw, null));
@@ -2525,6 +2532,7 @@ test "element and data segments" {
         .memory_index = 1,
         .offset = constExpr("\x41\x00\x0b"),
         .bytes = "hi",
+        .offset_bytes = 0,
     }};
     raw.data = &data_mem;
     try testing.expectError(error.UnknownMemory, validate(arena, &raw, null));
@@ -2534,8 +2542,11 @@ test "element and data segments" {
     const exprs = [_]RawModule.ConstExpr{constExpr("\xd0\x70\x0b")};
     const elems_passive = [_]RawModule.ElemSegment{.{
         .mode = .passive,
+        .table_index = 0,
+        .offset = null,
         .elem_type = .funcref,
         .init = .{ .exprs = &exprs },
+        .offset_bytes = 0,
     }};
     raw.elements = &elems_passive;
     const vm2 = try validate(arena, &raw, null);
@@ -2545,8 +2556,11 @@ test "element and data segments" {
     // Unknown function in funcs list.
     const elems_bad_func = [_]RawModule.ElemSegment{.{
         .mode = .declarative,
+        .table_index = 0,
+        .offset = null,
         .elem_type = .funcref,
         .init = .{ .funcs = &.{7} },
+        .offset_bytes = 0,
     }};
     raw.elements = &elems_bad_func;
     try testing.expectError(error.UnknownFunc, validate(arena, &raw, null));
@@ -2835,7 +2849,13 @@ test "bulk memory instructions" {
     const types = [_]FuncType{vv};
     const funcs = [_]u32{0};
     const mems = [_]RawModule.MemoryType{.{ .limits = .{ .min = 1, .max = 1 } }};
-    const data = [_]RawModule.DataSegment{.{ .mode = .passive, .bytes = "abc" }};
+    const data = [_]RawModule.DataSegment{.{
+        .mode = .passive,
+        .memory_index = 0,
+        .offset = null,
+        .bytes = "abc",
+        .offset_bytes = 0,
+    }};
     raw.types = &types;
     raw.func_type_indices = &funcs;
     raw.memories = &mems;
@@ -2879,8 +2899,11 @@ test "table instructions and ref instructions" {
     const exprs = [_]RawModule.ConstExpr{constExpr("\xd0\x70\x0b")};
     const elems = [_]RawModule.ElemSegment{.{
         .mode = .passive,
+        .table_index = 0,
+        .offset = null,
         .elem_type = .funcref,
         .init = .{ .exprs = &exprs },
+        .offset_bytes = 0,
     }};
     const ref_null_ft: FuncType = .{ .params = &.{}, .results = &.{.funcref} };
 
@@ -2953,8 +2976,11 @@ test "table instructions and ref instructions" {
     var raw2 = emptyRaw();
     const declare = [_]RawModule.ElemSegment{.{
         .mode = .declarative,
+        .table_index = 0,
+        .offset = null,
         .elem_type = .funcref,
         .init = .{ .funcs = &.{0} },
+        .offset_bytes = 0,
     }};
     raw2.types = &[_]FuncType{.{ .params = &.{}, .results = &.{.funcref} }};
     raw2.func_type_indices = &funcs;
@@ -3167,7 +3193,7 @@ test "diagnostics record offset, function index, and detail" {
     raw.imports = &imports;
     raw.func_type_indices = &funcs;
     raw.codes = &codes;
-    var diag: Diagnostics = .{};
+    var diag: Diagnostics = .empty;
     try testing.expectError(error.TypeMismatch, validate(arena, &raw, &diag));
     try testing.expectEqual(@as(?u32, 1), diag.function);
     try testing.expectEqual(@as(u32, 22), diag.offset);
@@ -3182,7 +3208,7 @@ test "diagnostics record offset, function index, and detail" {
         .offset = 7,
     }};
     raw2.exports = &exports;
-    var diag2: Diagnostics = .{};
+    var diag2: Diagnostics = .empty;
     try testing.expectError(error.UnknownFunc, validate(arena, &raw2, &diag2));
     try testing.expectEqual(@as(?u32, null), diag2.function);
     try testing.expectEqual(@as(u32, 7), diag2.offset);
@@ -3202,7 +3228,7 @@ test "diagnostics record offset, function index, and detail" {
     raw3.types = &types3;
     raw3.func_type_indices = &funcs3;
     raw3.codes = &codes3;
-    var diag3: Diagnostics = .{};
+    var diag3: Diagnostics = .empty;
     try testing.expectError(error.SimdUnsupported, validate(arena, &raw3, &diag3));
     try testing.expectEqual(@as(?u32, 0), diag3.function);
     try testing.expectEqual(@as(u32, 6), diag3.offset);

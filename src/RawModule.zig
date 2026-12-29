@@ -52,24 +52,45 @@ pub const ElemInit = union(enum) {
 
 pub const ElemSegment = struct {
     mode: ElemMode,
-    table_index: u32 = 0,
-    offset: ?ConstExpr = null,
+    table_index: u32,
+    offset: ?ConstExpr,
     elem_type: Valtype,
     init: ElemInit,
     /// Byte offset of the active offset expression, 0 when passive or
     /// declarative.
-    offset_bytes: u32 = 0,
+    offset_bytes: u32,
+
+    pub fn init(mode: ElemMode, elem_type: Valtype, init_values: ElemInit) ElemSegment {
+        return .{
+            .mode = mode,
+            .table_index = 0,
+            .offset = null,
+            .elem_type = elem_type,
+            .init = init_values,
+            .offset_bytes = 0,
+        };
+    }
 };
 
 pub const DataMode = enum { active, passive };
 
 pub const DataSegment = struct {
     mode: DataMode,
-    memory_index: u32 = 0,
-    offset: ?ConstExpr = null,
+    memory_index: u32,
+    offset: ?ConstExpr,
     bytes: []const u8,
     /// Byte offset of the active offset expression, 0 when passive.
-    offset_bytes: u32 = 0,
+    offset_bytes: u32,
+
+    pub fn init(mode: DataMode, bytes: []const u8) DataSegment {
+        return .{
+            .mode = mode,
+            .memory_index = 0,
+            .offset = null,
+            .bytes = bytes,
+            .offset_bytes = 0,
+        };
+    }
 };
 
 pub const LocalDecl = struct { count: u32, valtype: Valtype };
@@ -84,18 +105,33 @@ pub const CodeEntry = struct {
 
 /// Byte offset of each section's id byte in the module; 0 when absent.
 pub const SectionOffsets = struct {
-    type_sec: u32 = 0,
-    import_sec: u32 = 0,
-    function_sec: u32 = 0,
-    table_sec: u32 = 0,
-    memory_sec: u32 = 0,
-    global_sec: u32 = 0,
-    export_sec: u32 = 0,
-    start_sec: u32 = 0,
-    element_sec: u32 = 0,
-    code_sec: u32 = 0,
-    data_sec: u32 = 0,
-    data_count_sec: u32 = 0,
+    type_sec: u32,
+    import_sec: u32,
+    function_sec: u32,
+    table_sec: u32,
+    memory_sec: u32,
+    global_sec: u32,
+    export_sec: u32,
+    start_sec: u32,
+    element_sec: u32,
+    code_sec: u32,
+    data_sec: u32,
+    data_count_sec: u32,
+
+    pub const empty: SectionOffsets = .{
+        .type_sec = 0,
+        .import_sec = 0,
+        .function_sec = 0,
+        .table_sec = 0,
+        .memory_sec = 0,
+        .global_sec = 0,
+        .export_sec = 0,
+        .start_sec = 0,
+        .element_sec = 0,
+        .code_sec = 0,
+        .data_sec = 0,
+        .data_count_sec = 0,
+    };
 };
 
 pub const RawModule = struct {

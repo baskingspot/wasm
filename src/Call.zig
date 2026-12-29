@@ -16,13 +16,13 @@ pub const Call = @This();
 
 func_type: *const FuncType,
 arg_values: []const Value,
-result_values: [max_results]Value = undefined,
-result_len: u8 = 0,
+result_values: [max_results]Value,
+result_len: u8,
 /// Bit i is set once `setResult(i, ...)` has been called.
-written: u32 = 0,
-mem: ?*Memory = null,
-ctx: ?*anyopaque = null,
-exit_slot: ?*?u32 = null,
+written: u32,
+mem: ?*Memory,
+ctx: ?*anyopaque,
+exit_slot: ?*?u32,
 
 pub fn init(
     func_type: *const FuncType,
@@ -37,6 +37,9 @@ pub fn init(
     var call: Call = .{
         .func_type = func_type,
         .arg_values = args_slice,
+        .result_values = undefined,
+        .result_len = 0,
+        .written = 0,
         .mem = mem,
         .ctx = ctx,
         .exit_slot = exit_slot,
