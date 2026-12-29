@@ -1,7 +1,8 @@
 # WAST skip list for the v1 scope (docs/slop/wast-scope.md).
-# Paths are relative to test/testsuite/. One entry per line:
+# Paths are relative to test/testsuite/, or to the repository root for the
+# scripts in test/spec/. One entry per line:
 #   path<TAB>reason            whole file skipped
-#   path:LINE<TAB>reason        one top-level case skipped (1-based line of the form)
+#   path:LINE<TAB>reason        one top-level case skipped (the line it starts on)
 # Reasons name the out-of-cut feature. Sorted by path, then line.
 # The runner should also auto-skip (module quote ...) and text-malformed cases;
 # those cases are still listed explicitly below.
@@ -211,6 +212,25 @@ table_set64.wast	memory64
 table_size.wast	externref tables and multi-table
 table_size64.wast	memory64
 tag.wast	exception-handling
+test/spec/wg-1.0/imports.wast:309	1.0 single-table rule, lifted in core 2.0
+test/spec/wg-1.0/imports.wast:313	1.0 single-table rule, lifted in core 2.0
+test/spec/wg-1.0/imports.wast:317	1.0 single-table rule, lifted in core 2.0
+test/spec/wg-1.0/imports.wast:500	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:504	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:508	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:512	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:517	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:521	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:525	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:529	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:534	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:538	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:542	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:546	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:551	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:555	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:559	text-format (module quote ...)
+test/spec/wg-1.0/imports.wast:563	text-format (module quote ...)
 throw.wast	exception-handling
 throw_ref.wast	exception-handling
 traps0.wast	multi-memory

@@ -14,6 +14,9 @@ const wasm = @import("wasm");
 const script = @import("script.zig");
 const sexpr = @import("sexpr.zig");
 
+/// Built from `spectest.wat`, which describes it.
+const spectest_wasm = @embedFile("spectest.wasm");
+
 pub const empty_module_bytes = [_]u8{ 0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0 };
 
 pub const runner_limits: wasm.Limits = .{
@@ -32,6 +35,9 @@ pub const SkipEntry = struct {
     path: []const u8,
     line: ?u32 = null,
     reason: []const u8 = "",
+    /// Set when the entry skips something. A full run rejects unused entries,
+    /// so a stale line cannot sit in the list and later hide another command.
+    used: bool = false,
 };
 
 const SkipPath = struct { path: []const u8, line: ?u32 };
@@ -76,36 +82,44 @@ pub fn parseSkipList(gpa: Allocator, text: []const u8) ![]SkipEntry {
     return list.toOwnedSlice(gpa);
 }
 
-pub fn fileSkipReason(skips: []const SkipEntry, rel_path: []const u8) ?[]const u8 {
-    for (skips) |entry| {
+pub fn fileSkipReason(skips: []SkipEntry, rel_path: []const u8) ?[]const u8 {
+    for (skips) |*entry| {
         if (entry.line != null) continue;
-        if (std.mem.eql(u8, entry.path, rel_path)) return entry.reason;
+        if (!std.mem.eql(u8, entry.path, rel_path)) continue;
+        entry.used = true;
+        return entry.reason;
     }
     return null;
 }
 
+/// A line entry skips only the command that starts on that line.
 pub fn commandSkipReason(
-    skips: []const SkipEntry,
+    skips: []SkipEntry,
     rel_path: []const u8,
     start_line: u32,
-    end_line: u32,
 ) ?[]const u8 {
-    for (skips) |entry| {
+    for (skips) |*entry| {
         const line = entry.line orelse continue;
-        if (line < start_line or line > end_line) continue;
-        if (std.mem.eql(u8, entry.path, rel_path)) return entry.reason;
+        if (line != start_line) continue;
+        if (!std.mem.eql(u8, entry.path, rel_path)) continue;
+        entry.used = true;
+        return entry.reason;
     }
     return null;
 }
 
-/// Strips the testsuite prefix from a file path so skip-list entries can use
-/// paths relative to `test/testsuite/`.
+/// Names a script the way the skip list and the baseline do: relative to
+/// `test/testsuite/` for the vendored suite, and relative to the repository
+/// root for the other fixture directories.
 pub fn skipRelativePath(path: []const u8) []const u8 {
     var p = path;
     while (std.mem.startsWith(u8, p, "./")) p = p[2..];
     if (std.mem.startsWith(u8, p, "test/testsuite/")) return p["test/testsuite/".len..];
     const marker = "/test/testsuite/";
     if (std.mem.find(u8, p, marker)) |idx| return p[idx + marker.len ..];
+    for ([_][]const u8{ "/test/spec/", "/test/wast/" }) |root| {
+        if (std.mem.find(u8, p, root)) |idx| return p[idx + 1 ..];
+    }
     return p;
 }
 
@@ -285,13 +299,9 @@ pub fn valueMatches(
                 .any => !isNullRef(got),
                 .index => |index| got != null and got.? == index,
                 .name => |name| blk: {
-                    if (module) |m| {
-                        if (resolveFuncByName(m, name)) |index| {
-                            break :blk got != null and got.? == index;
-                        }
-                    }
-                    // Unresolvable name: accept any non-null reference.
-                    break :blk !isNullRef(got);
+                    const m = module orelse break :blk false;
+                    const index = resolveFuncByName(m, name) orelse break :blk false;
+                    break :blk got != null and got.? == index;
                 },
             },
             else => false,
@@ -413,20 +423,6 @@ pub fn isDecodeError(err: anyerror) bool {
         error.UnsupportedExternRef,
         error.DataCountMismatch,
         error.DataCountRequired,
-        => true,
-        else => false,
-    };
-}
-
-pub fn isLinkError(err: anyerror) bool {
-    return switch (err) {
-        error.UnknownImport,
-        error.DuplicateImport,
-        error.InvalidImportBinding,
-        error.ImportKindMismatch,
-        error.ImportTypeMismatch,
-        error.MemoryLimitExceeded,
-        error.TableLimitExceeded,
         => true,
         else => false,
     };
@@ -727,44 +723,9 @@ pub const FailureSink = struct {
     }
 };
 
-fn declaredFuncType(module: *const wasm.Module, type_index: u32) ?wasm.FuncType {
-    if (type_index >= module.raw.types.len) return null;
-    return module.raw.types[type_index];
-}
-
 const Handle = struct {
     module: *wasm.Module,
     inst: *wasm.Instance,
-};
-
-const Spectest = struct {
-    global_i32: wasm.Global,
-    global_i64: wasm.Global,
-    global_f32: wasm.Global,
-    global_f64: wasm.Global,
-    memory: wasm.Memory,
-    table: wasm.Table,
-
-    fn init(gpa: Allocator) !Spectest {
-        var state: Spectest = .{
-            .global_i32 = .init(.i32, .constant, .{ .i32 = 666 }),
-            .global_i64 = .init(.i64, .constant, .{ .i64 = 666 }),
-            .global_f32 = .init(.f32, .constant, .{ .f32 = 666.6 }),
-            .global_f64 = .init(.f64, .constant, .{ .f64 = 666.6 }),
-            .memory = undefined,
-            .table = undefined,
-        };
-        state.memory = try .init(gpa, 1, 2);
-        errdefer state.memory.deinit();
-        state.table = try .init(gpa, 10, 20);
-        return state;
-    }
-
-    fn deinit(self: *Spectest) void {
-        self.table.deinit();
-        self.memory.deinit();
-        self.* = undefined;
-    }
 };
 
 fn spectestNoop(call: *wasm.Call) wasm.Trap!void {
@@ -778,40 +739,6 @@ fn spectestNoop(call: *wasm.Call) wasm.Trap!void {
             .funcref => .{ .funcref = null },
         });
     }
-}
-
-const no_valtypes: [0]wasm.Valtype = .{};
-const i32_valtypes = [_]wasm.Valtype{.i32};
-const i64_valtypes = [_]wasm.Valtype{.i64};
-const f32_valtypes = [_]wasm.Valtype{.f32};
-const f64_valtypes = [_]wasm.Valtype{.f64};
-const i32_f32_valtypes = [_]wasm.Valtype{ .i32, .f32 };
-const f64_f64_valtypes = [_]wasm.Valtype{ .f64, .f64 };
-
-const SpectestFuncSig = struct {
-    name: []const u8,
-    params: []const wasm.Valtype,
-};
-
-const spectest_func_sigs = [_]SpectestFuncSig{
-    .{ .name = "print", .params = &no_valtypes },
-    .{ .name = "print_i32", .params = &i32_valtypes },
-    .{ .name = "print_i64", .params = &i64_valtypes },
-    .{ .name = "print_f32", .params = &f32_valtypes },
-    .{ .name = "print_f64", .params = &f64_valtypes },
-    .{ .name = "print_i32_f32", .params = &i32_f32_valtypes },
-    .{ .name = "print_f64_f64", .params = &f64_f64_valtypes },
-};
-
-/// Signature of a `spectest` print function, used to reject imports whose
-/// declared type differs from the host function's type.
-fn spectestFuncType(name: []const u8) ?wasm.FuncType {
-    for (spectest_func_sigs) |entry| {
-        if (std.mem.eql(u8, entry.name, name)) {
-            return .{ .params = entry.params, .results = &no_valtypes };
-        }
-    }
-    return null;
 }
 
 const Materialized = struct {
@@ -842,7 +769,7 @@ pub const RunOptions = struct {
     io: Io,
     assembler: *Assembler,
     verbose: bool,
-    skips: []const SkipEntry,
+    skips: []SkipEntry,
     failure_sink: *FailureSink,
     out: *Io.Writer,
 };
@@ -918,14 +845,11 @@ fn runFileFallible(
 
     for (parsed.slice(), 0..) |cmd, cmd_index| {
         var start_line: u32 = 0;
-        var end_line: u32 = 0;
         if (cmd_index < command_roots.len) {
             const node = tree.nodes[command_roots[cmd_index]];
             start_line = lines.lineAt(node.start);
-            const end_offset: usize = if (node.end > 0) node.end - 1 else 0;
-            end_line = lines.lineAt(end_offset);
         }
-        if (commandSkipReason(opts.skips, rel_path, start_line, end_line)) |reason| {
+        if (commandSkipReason(opts.skips, rel_path, start_line)) |reason| {
             state.skipped += 1;
             try state.logSkip(start_line, reason);
             continue;
@@ -951,7 +875,6 @@ const Runner = struct {
     rel_path: []const u8,
     out: *Io.Writer,
     sink: *FailureSink,
-    spectest: Spectest,
     handles: std.ArrayList(*Handle) = .empty,
     ids: std.StringHashMapUnmanaged(*Handle) = .empty,
     registrations: std.StringHashMapUnmanaged(*Handle) = .empty,
@@ -961,15 +884,46 @@ const Runner = struct {
     skipped: usize = 0,
 
     fn init(opts: RunOptions, rel_path: []const u8) !Runner {
-        return .{
+        var self: Runner = .{
             .gpa = opts.gpa,
             .assembler = opts.assembler,
             .verbose = opts.verbose,
             .rel_path = rel_path,
             .out = opts.out,
             .sink = opts.failure_sink,
-            .spectest = try .init(opts.gpa),
         };
+        errdefer self.deinit();
+        try self.registerSpectest();
+        return self;
+    }
+
+    /// Links `spectest` as an ordinary registered module. The library then
+    /// checks every import from it, and the runner needs no rules of its own.
+    fn registerSpectest(self: *Runner) !void {
+        const module = try self.gpa.create(wasm.Module);
+        module.* = wasm.Module.compile(self.gpa, spectest_wasm, .{}) catch |err| {
+            self.gpa.destroy(module);
+            return err;
+        };
+        const inst = self.spawnSpectest(module) catch |err| {
+            module.deinit();
+            self.gpa.destroy(module);
+            return err;
+        };
+        const handle = try self.addInstance(module, inst);
+        try self.registrations.put(self.gpa, "spectest", handle);
+    }
+
+    fn spawnSpectest(self: *Runner, module: *const wasm.Module) !wasm.Instance {
+        const imports = try self.gpa.alloc(wasm.Import, module.raw.imports.len);
+        defer self.gpa.free(imports);
+        for (imports, module.raw.imports) |*slot, entry| {
+            slot.* = .{ .module = entry.module, .name = entry.name, .func = &spectestNoop };
+        }
+        return wasm.Instance.spawn(self.gpa, module, .{
+            .imports = imports,
+            .limits = runner_limits,
+        });
     }
 
     fn deinit(self: *Runner) void {
@@ -983,7 +937,6 @@ const Runner = struct {
         self.handles.deinit(self.gpa);
         self.ids.deinit(self.gpa);
         self.registrations.deinit(self.gpa);
-        self.spectest.deinit();
         self.* = undefined;
     }
 
@@ -1042,104 +995,45 @@ const Runner = struct {
         }
     }
 
-    fn resolveImport(
+    /// Binds whatever the provider exports under the name, of any kind. Whether
+    /// it satisfies the import is the library's decision, so a mismatch must
+    /// reach `Instance.spawn` instead of disappearing here.
+    fn resolveImport(self: *Runner, module_name: []const u8, name: []const u8) ?wasm.Import {
+        const provider = self.registrations.get(module_name) orelse return null;
+        const inst = provider.inst;
+        var binding: wasm.Import = .{ .module = module_name, .name = name };
+        if (inst.funcIndex(name)) |index| {
+            binding.wasm_func = .{ .target = @ptrCast(inst.core), .func_index = index };
+        } else if (inst.exportGlobal(name)) |global| {
+            binding.global = global;
+        } else if (inst.exportMemory(name)) |memory| {
+            binding.memory = memory;
+        } else if (inst.exportTable(name)) |table| {
+            binding.table = table;
+        } else return null;
+        return binding;
+    }
+
+    /// The error the library must report for an unlinkable module, or null when
+    /// the script's message is unknown to the runner.
+    fn expectedLinkError(
         self: *Runner,
         module: *const wasm.Module,
-        entry: anytype,
-    ) !?wasm.Import {
-        const module_name = entry.module;
-        const name = entry.name;
-        if (std.mem.eql(u8, module_name, "spectest")) {
-            switch (entry.desc) {
-                .func => |type_index| {
-                    const declared = declaredFuncType(module, type_index) orelse return null;
-                    const expected = spectestFuncType(name) orelse return null;
-                    if (!expected.eql(declared)) return null;
-                    return .{ .module = module_name, .name = name, .func = &spectestNoop };
-                },
-                .global => {
-                    if (std.mem.eql(u8, name, "global_i32")) {
-                        return .{
-                            .module = module_name,
-                            .name = name,
-                            .global = &self.spectest.global_i32,
-                        };
-                    }
-                    if (std.mem.eql(u8, name, "global_i64")) {
-                        return .{
-                            .module = module_name,
-                            .name = name,
-                            .global = &self.spectest.global_i64,
-                        };
-                    }
-                    if (std.mem.eql(u8, name, "global_f32")) {
-                        return .{
-                            .module = module_name,
-                            .name = name,
-                            .global = &self.spectest.global_f32,
-                        };
-                    }
-                    if (std.mem.eql(u8, name, "global_f64")) {
-                        return .{
-                            .module = module_name,
-                            .name = name,
-                            .global = &self.spectest.global_f64,
-                        };
-                    }
-                },
-                .memory => {
-                    if (std.mem.eql(u8, name, "memory")) {
-                        return .{
-                            .module = module_name,
-                            .name = name,
-                            .memory = &self.spectest.memory,
-                        };
-                    }
-                },
-                .table => {
-                    if (std.mem.eql(u8, name, "table")) {
-                        return .{
-                            .module = module_name,
-                            .name = name,
-                            .table = &self.spectest.table,
-                        };
-                    }
-                },
-            }
-            return null;
+        message: []const u8,
+    ) ?wasm.LinkError {
+        if (std.mem.eql(u8, message, "unknown import")) return error.UnknownImport;
+        if (!std.mem.eql(u8, message, "incompatible import type")) return null;
+        for (module.raw.imports) |entry| {
+            const binding = self.resolveImport(entry.module, entry.name) orelse continue;
+            const same_kind = switch (entry.desc) {
+                .func => binding.wasm_func != null,
+                .global => binding.global != null,
+                .memory => binding.memory != null,
+                .table => binding.table != null,
+            };
+            if (!same_kind) return error.ImportKindMismatch;
         }
-
-        const provider = self.registrations.get(module_name) orelse return null;
-        switch (entry.desc) {
-            .func => |type_index| {
-                const index = provider.inst.funcIndex(name) orelse return null;
-                _ = declaredFuncType(module, type_index) orelse return null;
-                // A wasm-function binding is linked onto the shared stack;
-                // `Instance.spawn` compares the provider's actual signature
-                // with the importer's declared type and fails the link with
-                // ImportTypeMismatch when they differ.
-                return .{
-                    .module = module_name,
-                    .name = name,
-                    .wasm_func = .{
-                        .target = @ptrCast(provider.inst.core),
-                        .func_index = index,
-                    },
-                };
-            },
-            .global => {
-                const global = provider.inst.exportGlobal(name) orelse return null;
-                return .{ .module = module_name, .name = name, .global = global };
-            },
-            .memory => {
-                const memory = provider.inst.exportMemory(name) orelse return null;
-                return .{ .module = module_name, .name = name, .memory = memory };
-            },
-            .table => {
-                const table = provider.inst.exportTable(name) orelse return null;
-                return .{ .module = module_name, .name = name, .table = table };
-            },
-        }
+        return error.ImportTypeMismatch;
     }
 
     fn makeImports(self: *Runner, module: *const wasm.Module) ![]wasm.Import {
@@ -1156,7 +1050,7 @@ const Runner = struct {
                 }
             }
             if (duplicate) continue;
-            if (try self.resolveImport(module, entry)) |binding| {
+            if (self.resolveImport(entry.module, entry.name)) |binding| {
                 try imports.append(self.gpa, binding);
             }
         }
@@ -1552,9 +1446,13 @@ const Runner = struct {
         defer module.deinit();
         var spawn_diag: wasm.Diagnostics = .empty;
         const inst = self.spawnNew(&module, &spawn_diag) catch |err| {
-            if (isLinkError(err)) return;
-            self.fail(line, "assert_unlinkable: expected link error \"{s}\", got {s}", .{
-                a.message, @errorName(err),
+            const expected = self.expectedLinkError(&module, a.message) orelse {
+                self.fail(line, "assert_unlinkable: no error is mapped to \"{s}\"", .{a.message});
+                return error.CommandFailed;
+            };
+            if (err == expected) return;
+            self.fail(line, "assert_unlinkable: expected {s} for \"{s}\", got {s}", .{
+                @errorName(expected), a.message, @errorName(err),
             });
             return error.CommandFailed;
         };
@@ -1629,7 +1527,7 @@ test "skip list parser handles comments, tabs and path:line" {
     try testing.expectEqualStrings("", entries[3].reason);
 }
 
-test "skip matching: file-level and command line spans" {
+test "skip entries match a file or an exact start line, and record use" {
     const text =
         "file.wast\twhole file\n" ++
         "other.wast:10\tline ten\n" ++
@@ -1640,14 +1538,14 @@ test "skip matching: file-level and command line spans" {
     try testing.expect(fileSkipReason(entries, "other.wast") == null);
     try testing.expectEqualStrings(
         "line ten",
-        commandSkipReason(entries, "other.wast", 8, 12).?,
+        commandSkipReason(entries, "other.wast", 10).?,
     );
-    try testing.expect(commandSkipReason(entries, "other.wast", 13, 19) == null);
-    try testing.expectEqualStrings(
-        "line twenty",
-        commandSkipReason(entries, "other.wast", 20, 20).?,
-    );
-    try testing.expect(commandSkipReason(entries, "nope.wast", 0, 100) == null);
+    // A command that starts earlier and spans line 20 is not skipped.
+    try testing.expect(commandSkipReason(entries, "other.wast", 19) == null);
+    try testing.expect(commandSkipReason(entries, "nope.wast", 10) == null);
+    try testing.expect(entries[0].used);
+    try testing.expect(entries[1].used);
+    try testing.expect(!entries[2].used);
 }
 
 test "skipRelativePath strips testsuite prefixes" {
@@ -1658,6 +1556,10 @@ test "skipRelativePath strips testsuite prefixes" {
         skipRelativePath("/tmp/repo/test/testsuite/custom/foo.wast"),
     );
     try testing.expectEqualStrings("i32.wast", skipRelativePath("i32.wast"));
+    try testing.expectEqualStrings(
+        "test/spec/wg-1.0/select.wast",
+        skipRelativePath("/tmp/repo/test/spec/wg-1.0/select.wast"),
+    );
 }
 
 test "escapeConfusables rewrites raw bidi controls only" {
@@ -1752,8 +1654,8 @@ test "value matching: either and funcref" {
     try testing.expect(!valueMatches(.{ .funcref = 3 }, .{ .funcref_ref = .{
         .index = 4,
     } }, null));
-    // Unresolvable name: any non-null matches.
-    try testing.expect(valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
+    // A name that does not resolve matches nothing.
+    try testing.expect(!valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
         .name = "$missing",
     } }, null));
     try testing.expect(!valueMatches(.{ .funcref = null }, .{ .funcref_ref = .{
@@ -1776,8 +1678,8 @@ test "value matching resolves function names through the name section" {
     try testing.expect(!valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
         .name = "$f",
     } }, &module));
-    // Missing name falls back to any non-null.
-    try testing.expect(valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
+    // A name the module does not have matches nothing.
+    try testing.expect(!valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
         .name = "$other",
     } }, &module));
 }
@@ -1816,23 +1718,66 @@ test "error category helpers" {
     try testing.expect(!isValidateError(error.BadMagic));
     try testing.expect(isDecodeError(error.BadMagic));
     try testing.expect(!isDecodeError(error.TypeMismatch));
-    try testing.expect(isLinkError(error.UnknownImport));
-    try testing.expect(!isLinkError(error.Unreachable));
     try testing.expect(isTrapError(error.Unreachable));
     try testing.expect(!isTrapError(error.UnknownImport));
     try testing.expectEqual(@as(?wasm.Trap, error.Unreachable), trapFromError(error.Unreachable));
     try testing.expectEqual(@as(?wasm.Trap, null), trapFromError(error.UnknownImport));
 }
 
-test "spectest function signatures" {
-    const print_i32 = spectestFuncType("print_i32").?;
-    try testing.expectEqualSlices(wasm.Valtype, &.{.i32}, print_i32.params);
-    try testing.expectEqual(@as(usize, 0), print_i32.results.len);
-    const print_i32_f32 = spectestFuncType("print_i32_f32").?;
-    try testing.expectEqualSlices(wasm.Valtype, &.{ .i32, .f32 }, print_i32_f32.params);
-    try testing.expectEqual(@as(usize, 0), print_i32_f32.results.len);
-    try testing.expectEqual(@as(usize, 0), spectestFuncType("print").?.params.len);
-    try testing.expect(spectestFuncType("not_a_spectest_func") == null);
+/// `(module (type (func)) (import "spectest" name (func (type 0))))`
+fn importFuncModule(comptime name: []const u8) []const u8 {
+    const entry = "\x01\x08spectest" ++ [_]u8{name.len} ++ name ++ "\x00\x00";
+    const bytes = empty_module_bytes ++ "\x01\x04\x01\x60\x00\x00\x02" ++
+        [_]u8{entry.len} ++ entry;
+    return bytes;
+}
+
+test "assert_unlinkable requires the library's own error" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var environ: std.process.Environ.Map = .init(gpa);
+    defer environ.deinit();
+    var assembler: Assembler = try .init(gpa, io, &environ);
+    defer assembler.deinit();
+    var sink: FailureSink = .init(gpa);
+    defer sink.deinit();
+    var discard_buffer: [64]u8 = undefined;
+    var discard: Io.Writer.Discarding = .init(&discard_buffer);
+
+    var state: Runner = try .init(.{
+        .gpa = gpa,
+        .io = io,
+        .assembler = &assembler,
+        .verbose = false,
+        .skips = &.{},
+        .failure_sink = &sink,
+        .out = &discard.writer,
+    }, "unit.wast");
+    defer state.deinit();
+
+    const incompatible = "incompatible import type";
+    const Case = struct { bytes: []const u8, message: []const u8, passes: bool };
+    for ([_]Case{
+        // A global, a table, and a memory imported as a function.
+        .{ .bytes = importFuncModule("global_i32"), .message = incompatible, .passes = true },
+        .{ .bytes = importFuncModule("table"), .message = incompatible, .passes = true },
+        .{ .bytes = importFuncModule("memory"), .message = incompatible, .passes = true },
+        // A function with another signature.
+        .{ .bytes = importFuncModule("print_i32"), .message = incompatible, .passes = true },
+        .{ .bytes = importFuncModule("missing"), .message = "unknown import", .passes = true },
+        // The wrong link error, a message with no mapping, and a module that links.
+        .{ .bytes = importFuncModule("missing"), .message = incompatible, .passes = false },
+        .{ .bytes = importFuncModule("table"), .message = "unknown import", .passes = false },
+        .{ .bytes = importFuncModule("table"), .message = "something else", .passes = false },
+        .{ .bytes = importFuncModule("print"), .message = incompatible, .passes = false },
+    }) |case| {
+        const passed_before = state.passed;
+        state.runCommand(.{ .assert_unlinkable = .{
+            .module = .{ .form = .{ .binary = case.bytes } },
+            .message = case.message,
+        } }, 1);
+        try testing.expectEqual(case.passes, state.passed > passed_before);
+    }
 }
 
 test "command auto-skip: input/output, quote modules, malformed text" {

@@ -72,7 +72,7 @@ src/Memory.zig, Table.zig, Global.zig      -> store objects and funcref handles
 src/interpreter.zig, numeric.zig           -> executes frames on *Instance
 src/Instance.zig, Module.zig, root.zig     -> public surface
 src/wasi/{root,abi,Capabilities,Fd,Preview1}.zig -> wasm-wasi module
-test/wast/{main,runner,script,sexpr}.zig, test/acceptance/*, test/fuzz/*,
+test/wast/{main,runner,Baseline,script,sexpr}.zig, test/acceptance/*, test/fuzz/*,
 bench/{bench,fuel}.zig, bench/fixtures/*,
 examples/{run,demo,plugin,escape}.zig          -> developer only
 ```
@@ -844,14 +844,20 @@ embedder reads `exitCode()`.
   lists nest at most `max_depth = 1024` levels and deeper input fails with
   `error.NestingTooDeep` instead of overflowing the stack). It imports only
   `wasm` (no `wasm-wasi`, no `std.Io` in the library).
-- The runner reads `.wast` files or directories, defaults to `test/testsuite/`
-  when given no path, reads the skip list `docs/slop/wast-skip.txt` (one
+- The runner reads `.wast` files or directories, defaults to `test/testsuite/`,
+  `test/spec/`, and `test/wast/fixtures/` when given no path, reads the skip list `docs/slop/wast-skip.txt` (one
   `path<TAB>reason` line for a whole file or `path:line<TAB>reason` for one
-  top-level case, relative to `test/testsuite/`), and exits nonzero on any
+  top-level case that starts on that line, relative to `test/testsuite/` or to
+  the repository root for the other two directories), and exits nonzero on any
   failure, printing per-file and total pass/fail/skip counts. `main.zig` also
   accepts `--filter=SUBSTR` and `--verbose`, and ignores one leading `--`
   argument so `just wast -- test/...` / `zig build wast -- -- test/...` style
   invocations still parse paths.
+- A run with no failures can still fail on coverage. `Baseline.zig` compares each
+  script with its exact pass and skip counts in `test/wast/expected.txt`. A run
+  over every script also rejects a recorded script that did not run and a skip
+  entry that skipped nothing. Any run that executes no script fails, so a
+  `--filter` with a typo is an error.
 - Text modules are assembled to binary by invoking `wasm-tools parse` through
   `std.process.run` (executable from `WASM_TOOLS` or `wasm-tools` on PATH;
   temp files under `TMPDIR` or `.zig-cache`, cleaned up on exit). wasm-tools
@@ -868,10 +874,14 @@ embedder reads `exitCode()`.
   `assert_uninstantiable`. Expected return patterns include `nan:canonical`,
   `nan:arithmetic`, and `nan:0x...` bit patterns (and either forms); the runner
   compares raw f32/f64 bits. Trap strings map to `Trap` names; invalid vs
-  malformed uses `CompileError` category; unlinkable/uninstantiable use
-  `LinkError`/trap outcomes. Named module imports link `spectest` exports
-  (host funcs, globals, memory, table) and registered instances' exported
-  funcs, globals, memory, and tables; module-to-module function imports bind
+  malformed uses `CompileError` category; uninstantiable uses the trap outcome.
+  `assert_unlinkable` requires one error: `UnknownImport` for "unknown import",
+  and for "incompatible import type" `ImportKindMismatch` when the provider
+  exports another kind, else `ImportTypeMismatch`. The runner binds any export
+  with the imported name, whatever its kind, and leaves the decision to
+  `Instance.spawn`. `spectest` is a registered instance like any other, built
+  from `test/wast/spectest.wat`, which exports host functions again so that the
+  library checks their types; module-to-module function imports bind
   through `Import.wasm_func` with the provider's `Instance.exportFunc`, so
   `Instance.spawn` checks the signature and cross-instance calls run on the
   shared stack. Skips are recorded, never deleted; the testsuite is a vendored

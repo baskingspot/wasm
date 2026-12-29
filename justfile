@@ -10,7 +10,7 @@ default:
 test:
     zig build test --summary all
 
-[doc("Run the WebAssembly spec testsuite through the WAST runner; paths select files (just wast test/testsuite/i32.wast), the default is test/testsuite")]
+[doc("Run the WebAssembly spec testsuite through the WAST runner; paths select files (just wast test/testsuite/i32.wast), the default is every script, checked against test/wast/expected.txt")]
 [group("test")]
 wast *ARGS:
     zig build wast --summary all -- {{ ARGS }}

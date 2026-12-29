@@ -11,7 +11,7 @@ The runtime is implemented. `docs/slop/design.md` holds the scope and the cut, `
 ## Sources of truth
 
 - WebAssembly Core Specification 2.0 (`https://webassembly.github.io/spec/core/`) is the format and semantics authority. `docs/slop/design.md` holds the in-scope feature list and the cut list.
-- `WebAssembly/testsuite` mirrors the core spec tests and the proposal tests and is vendored at `test/testsuite/`. Do not edit vendored tests. Record every skipped case in `docs/slop/wast-skip.txt` and keep the summary in `docs/slop/wast-scope.md`.
+- `WebAssembly/testsuite` mirrors the core spec tests and the proposal tests and is vendored at `test/testsuite/`. Do not edit vendored tests. `test/spec/` holds unmodified core scripts from the `WebAssembly/spec` tags `wg-1.0` and `wg-2.0`, for the cases the vendored suite mixes with later proposals; do not edit those either. Record every skipped case in `docs/slop/wast-skip.txt` and keep the summary in `docs/slop/wast-scope.md`.
 - Zig's `std/os/wasi.zig` is the guest-side preview1 list: 45 functions under `wasi_snapshot_preview1`.
 - The import module name is `wasi_snapshot_preview1`. WASI 0.2 components, wasm GC, SIMD, threads, and Emscripten are out of scope for v1.
 
@@ -30,7 +30,7 @@ Zig 0.17.1 is the minimum, matching `minimum_zig_version` in `build.zig.zon`, an
 ## Layout
 
 - Unit tests are colocated in `src/` and run with `just test` through testingx's simple runner; the build forwards `--allow-empty-filter` so one filter can be sent to both test binaries (`just test -- --filter=Decoder`).
-- `test/testsuite/` is the vendored WebAssembly testsuite; do not edit it. `test/wast/` is the WAST runner behind `just wast`. It reads the skip list in `docs/slop/wast-skip.txt` (summary in `docs/slop/wast-scope.md`) and assembles text modules with `wasm-tools` from the dev shell.
+- `test/testsuite/` is the vendored WebAssembly testsuite; do not edit it. `test/wast/` is the WAST runner behind `just wast`, with this repository's own scripts in `test/wast/fixtures/`. It reads the skip list in `docs/slop/wast-skip.txt` (summary in `docs/slop/wast-scope.md`), compares each script with its counts in `test/wast/expected.txt`, and assembles text modules with `wasm-tools` from the dev shell.
 - `test/acceptance/` builds Zig `wasm32-wasi` and `wasm32-freestanding` guests and runs them under `wasm` and `wasm-wasi` through `examples/run.zig` (`just acceptance`); `test/acceptance/check.zig` compares the WASI guests with native builds.
 - `examples/` holds the CLI showcase (`just demo`): `run.zig` is the `wasm-run` CLI (`run` a WASI module with `--dir`/`--env` and `Limits`, `call` a freestanding export with an `env.log` host import), `demo.zig` is the driver that runs 5 checked beats, `plugin.zig` is the freestanding guest (`env.log` import, `greet`/`add`/`spin` exports), and `escape.zig` is the WASI guest that tries to leave its preopen through `..` and a symlink. `examples/README.md` describes the flags and beats.
 - `test/fuzz/` mutates seed modules through decode, validate, spawn, and call (`just fuzz`); its two helper tests run in `zig build test`, and `just fuzz-x86` runs the x86_64 Debug smoke under `qemu-user`.
