@@ -45,10 +45,11 @@ fuzz *ARGS:
 fuzz-x86:
     zig build fuzz -Dtarget=x86_64-linux -Doptimize=Debug -fqemu -- --iterations 300
 
-[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
+[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), baskingspot-lint, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]
 lint:
     ziglint
+    baskingspot-lint src
     ziglint fmt --check src test bench examples build.zig
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md CHANGELOG.md test/acceptance/README.md docs/slop .github
