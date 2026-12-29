@@ -452,6 +452,7 @@ fn callExport(ctx: *Ctx, opts: *const Options) !u8 {
         .name = "log",
         .func = &hostLog,
         .context = @ptrCast(&printer),
+        .func_type = .{ .params = &.{ .i32, .i32 }, .results = &.{} },
     }};
 
     var diag: wasm.Diagnostics = .empty;
