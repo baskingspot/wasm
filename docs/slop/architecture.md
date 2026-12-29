@@ -447,17 +447,13 @@ table/global handle) reaches either one.
 
 Execution lifetime: stack slots and frames borrow their Cores. A thread-local
 execution depth defers zero-reference destruction and cycle collection until
-the outermost call finishes. Intrusive root links retain funcref arguments and
-host results without allocating. Each Core has separate active and result
-links because one Core can belong to both sets. At an outermost call entry,
-new argument roots are secured before the previous Results roots are released.
-A funcref in Results stays valid until the next outermost call or an external
-release on that thread. Instance deinit and host table/global overwrite or
-deinit count as external releases. Table and Global retain a new handle before
-releasing the old one, so storing a returned funcref preserves its owner.
-Outermost exit releases active roots and collects deferred Cores after result
-roots are secured. Final teardown releases the last Results generation even
-when no further call occurs.
+the outermost call finishes. The returning Instance retains each funcref in
+Results. That Instance releases the previous generation after entering its
+next call and during deinit. Execution deferral keeps those handles valid while
+the next call consumes them through arguments, callbacks, or a trap. Calls on
+unrelated Instances do not affect Results. Store a funcref in a Table or Global
+for ownership beyond the returning Instance's next call or deinit. A dirty flag
+limits the exit collection to calls that released a root or final reference.
 
 The `Instance` fields visible to the interpreter:
 
@@ -554,9 +550,10 @@ cross-instance callee's own `Limits` are enforced on top of that capacity.
 Host callees run via `invokeTopLevelHost` / `invokeHostIn` (below). Return
 copies the top `result_count` slots down to `frame.base`, pops the frame, sets
 `sp = base + result_count`; at `fp == 0` the root collects
-`values[0..result_count]` into `Results` via `slotToValue`. Funcref results
-retain their owners through the thread-local result root list. After any call
-or trap `abort()` resets `fp` and `sp` to zero. Branch execution uses `Target`:
+`values[0..result_count]` into `Results` via `slotToValue`. The returning
+Instance retains funcref result owners until its next call or deinit. After
+any call or trap `abort()` resets `fp` and `sp` to zero. Branch execution uses
+`Target`:
 copy the top `arity` slots to `base + local_count + height`, set `sp`, set
 `pc`. `else` jumps to its target past `end`. `call` uses `owner.resolveFunc`
 and `enterCallResolved`; a `.host` resolved entry runs immediately and writes
@@ -1061,9 +1058,10 @@ pass arguments through `-- {{ ARGS }}`.
   When the last external root drops but internal references remain,
   `collectUnreachable` mark-and-sweeps unreachable cycles, clearing edges among
   collected Cores before destroying them. Deferred execution destruction and
-  intrusive boundary roots protect borrowed frames, stack handles, and Results
-  without per-slot refcounting. This replaces the earlier zombie/retained-table
-  scan design and keeps the common spawn path free of table scans.
+  Instance-owned Results protect borrowed frames, stack handles, and returned
+  funcrefs without per-slot refcounting. This replaces the earlier
+  zombie/retained-table scan design and keeps the common spawn path free of
+  table scans.
 - `std.Io` convenience in v1: files, stdio, clock, and random all need host
   I/O; keeping pure `Capabilities` separate preserves deterministic tests and
   embedder control while `initIo`/`bindIo` gives the one-line path.
