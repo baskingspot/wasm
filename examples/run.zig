@@ -529,8 +529,8 @@ fn printValue(out: *Io.Writer, value: wasm.Value) !void {
         .i64 => |v| try out.print("{d}", .{v}),
         .f32 => |v| try out.print("{d}", .{v}),
         .f64 => |v| try out.print("{d}", .{v}),
-        .funcref => |ref| if (ref) |index| {
-            try out.print("{d}", .{index});
+        .funcref => |ref| if (ref) |func| {
+            try out.print("{d}", .{func.func_index});
         } else {
             try out.writeAll("null");
         },

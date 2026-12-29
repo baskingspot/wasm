@@ -5,8 +5,10 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 
+const Funcref = @import("Funcref.zig");
 const Memory = @import("Memory.zig").Memory;
 const values = @import("Value.zig");
+const FuncRef = values.FuncRef;
 const FuncType = values.FuncType;
 const max_results = values.max_results;
 const Valtype = values.Valtype;
@@ -125,6 +127,8 @@ pub fn requestExit(self: *Call, code: u32) void {
     if (self.exit_slot) |slot| slot.* = code;
 }
 
+fn ignoreRef(_: *anyopaque, _: bool) void {}
+
 test "args and results follow the function type" {
     const params = [_]Valtype{ .i32, .f64 };
     const result_types = [_]Valtype{ .i64, .funcref };
@@ -146,7 +150,10 @@ test "args and results follow the function type" {
     try testing.expectEqual(@as(u8, 0), call.result_len);
 
     // Writing a later slot raises `result_len`; writing an earlier slot leaves it.
-    call.setResult(1, .{ .funcref = 3 });
+    var owner: u8 = 0;
+    const ops: Funcref.Ops = .{ .retain = &ignoreRef, .release = &ignoreRef };
+    const object: Funcref.Obj = .{ .instance = &owner, .func_index = 3, .ops = &ops };
+    call.setResult(1, .{ .funcref = &object });
     try testing.expectEqual(@as(u8, 2), call.result_len);
     call.setResult(0, .{ .i64 = -9 });
     try testing.expectEqual(@as(u8, 2), call.result_len);
@@ -154,7 +161,7 @@ test "args and results follow the function type" {
     const out = call.results();
     try testing.expectEqual(@as(usize, 2), out.len);
     try testing.expectEqual(@as(i64, -9), out[0].i64);
-    try testing.expectEqual(@as(?u32, 3), out[1].funcref);
+    try testing.expectEqual(@as(?FuncRef, &object), out[1].funcref);
 
     // No result written yet: results() is empty rather than exposing slots.
     var fresh: Call = .init(&func_type, &arg_list, null, null, null);
