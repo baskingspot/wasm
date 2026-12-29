@@ -226,6 +226,9 @@ fn freeStrings(self: *Capabilities, list: *std.ArrayList([]u8)) void {
 fn clockFor(clock_id: u32) Io.Clock {
     return switch (clock_id) {
         abi.CLOCKID_REALTIME => .real,
+        abi.CLOCKID_MONOTONIC => .awake,
+        abi.CLOCKID_PROCESS_CPUTIME_ID => .cpu_process,
+        abi.CLOCKID_THREAD_CPUTIME_ID => .cpu_thread,
         else => .awake,
     };
 }
@@ -430,4 +433,11 @@ test "allocFd enforces the descriptor table cap" {
     try testing.expect(caps.closeFd(max_fds - 1));
     const reused = try caps.allocFd(Fd.standard(.stdin));
     try testing.expectEqual(@as(u32, max_fds - 1), reused);
+}
+
+test "clockFor maps preview1 clocks to matching Io clocks" {
+    try testing.expectEqual(Io.Clock.real, clockFor(abi.CLOCKID_REALTIME));
+    try testing.expectEqual(Io.Clock.awake, clockFor(abi.CLOCKID_MONOTONIC));
+    try testing.expectEqual(Io.Clock.cpu_process, clockFor(abi.CLOCKID_PROCESS_CPUTIME_ID));
+    try testing.expectEqual(Io.Clock.cpu_thread, clockFor(abi.CLOCKID_THREAD_CPUTIME_ID));
 }

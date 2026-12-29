@@ -29,6 +29,8 @@ const Preview1 = @This();
 const func_count = 45;
 const module_name = "wasi_snapshot_preview1";
 const max_symlink_depth = 40;
+const valid_fdflags: u16 = abi.FDFLAGS_APPEND | abi.FDFLAGS_DSYNC |
+    abi.FDFLAGS_NONBLOCK | abi.FDFLAGS_RSYNC | abi.FDFLAGS_SYNC;
 
 caps: *Capabilities,
 imports_table: [func_count]Import,
@@ -441,7 +443,13 @@ fn fdFdstatSetFlags(call: *Call) Trap!void {
     if (self.caps.io == null) return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
     if (!entry.hasRight(abi.RIGHTS_FD_FDSTAT_SET_FLAGS)) return returnErrno(call, .NOTCAPABLE);
-    entry.flags = @truncate(argU32(call, 1));
+    switch (entry.kind) {
+        .dir, .preopen => return returnErrno(call, .ISDIR),
+        .file, .stdio => {},
+    }
+    const raw = argU32(call, 1);
+    if (raw & ~@as(u32, valid_fdflags) != 0) return returnErrno(call, .INVAL);
+    entry.flags = @truncate(raw);
     return returnErrno(call, .SUCCESS);
 }
 
@@ -901,16 +909,16 @@ fn writeStrings(
     ptrs_ptr: u32,
     buf_ptr: u32,
     strings: []const []u8,
-) !void {
-    var cursor = buf_ptr;
+) error{MemoryOutOfBounds}!void {
+    var cursor: u64 = buf_ptr;
     for (strings, 0..) |text, index| {
-        const entry_delta = std.math.mul(u32, @intCast(index), 4) catch return error.Overflow;
-        const entry_ptr = try std.math.add(u32, ptrs_ptr, entry_delta);
-        try writeU32(mem, entry_ptr, cursor);
-        try mem.write(cursor, text);
-        const end = try std.math.add(u32, cursor, @intCast(text.len));
-        try mem.write(end, &.{0});
-        cursor = try std.math.add(u32, end, 1);
+        const entry_ptr = try offset32(ptrs_ptr, @as(u64, index) * 4);
+        const str_ptr = std.math.cast(u32, cursor) orelse return error.MemoryOutOfBounds;
+        try writeU32(mem, entry_ptr, str_ptr);
+        try mem.write(str_ptr, text);
+        const nul_ptr = try offset32(str_ptr, text.len);
+        try mem.write(nul_ptr, &.{0});
+        cursor = @as(u64, nul_ptr) + 1;
     }
 }
 
@@ -1440,8 +1448,7 @@ fn openEntry(
     if (wants_write and dir_entry.inheriting & abi.RIGHTS_FD_WRITE == 0) return error.NotCapable;
     const rights = request.base & dir_entry.inheriting;
     const inheriting = request.inheriting & dir_entry.inheriting;
-    const flags = request.fdflags & (abi.FDFLAGS_APPEND | abi.FDFLAGS_DSYNC |
-        abi.FDFLAGS_NONBLOCK | abi.FDFLAGS_RSYNC | abi.FDFLAGS_SYNC);
+    const flags = request.fdflags & valid_fdflags;
     const effective_follow = request.follow or path.trailing_slash;
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, dir_fd, path, effective_follow, &leaf_storage);
@@ -1717,20 +1724,33 @@ const PollPlan = struct {
     immediate: bool,
 };
 
+fn validPollClock(clock_id: u32) bool {
+    return clock_id == abi.CLOCKID_REALTIME or clock_id == abi.CLOCKID_MONOTONIC;
+}
+
 /// WASI `poll_oneoff` blocks until the first clock subscription is ready.
 /// Non-clock subscriptions are reported immediately as ENOTSUP, so when one is
 /// present the call does not sleep and only already-due clocks are emitted.
-fn planPoll(self: *Preview1, mem: *Memory, in_ptr: u32, count: u32) !PollPlan {
+fn planPoll(
+    self: *Preview1,
+    mem: *Memory,
+    in_ptr: u32,
+    count: u32,
+    elapsed: u64,
+) !PollPlan {
     var immediate = false;
     var earliest: ?u64 = null;
     var index: u32 = 0;
     while (index < count) : (index += 1) {
         const sub = try readSubscription(mem, in_ptr, index);
-        if (sub.tag == abi.EVENTTYPE_CLOCK) {
-            const remaining = clockRemaining(self, sub.u.clock) orelse return error.Inval;
-            earliest = if (earliest) |value| @min(value, remaining) else remaining;
-        } else {
-            immediate = true;
+        switch (sub.tag) {
+            abi.EVENTTYPE_CLOCK => {
+                const remaining = clockRemaining(self, sub.u.clock, elapsed) orelse
+                    return error.Inval;
+                earliest = if (earliest) |value| @min(value, remaining) else remaining;
+            },
+            abi.EVENTTYPE_FD_READ, abi.EVENTTYPE_FD_WRITE => immediate = true,
+            else => return error.Inval,
         }
     }
     return .{
@@ -1739,17 +1759,20 @@ fn planPoll(self: *Preview1, mem: *Memory, in_ptr: u32, count: u32) !PollPlan {
     };
 }
 
-fn clockRemaining(self: *Preview1, clock: abi.SubscriptionClock) ?u64 {
-    if (!validClock(clock.id)) return null;
-    if (clock.flags & abi.SUBSCRIPTION_CLOCK_ABSTIME == 0) return clock.timeout;
-    const now = self.caps.clockNow(clock.id);
+fn clockRemaining(self: *Preview1, clock: abi.SubscriptionClock, elapsed: u64) ?u64 {
+    if (!validPollClock(clock.id)) return null;
+    if (clock.flags & abi.SUBSCRIPTION_CLOCK_ABSTIME == 0) {
+        return if (clock.timeout <= elapsed) 0 else clock.timeout - elapsed;
+    }
+    const raw = self.caps.clockNow(clock.id);
+    const now = if (self.caps.clock_source == .forced) raw +| elapsed else raw;
     return if (clock.timeout <= now) 0 else clock.timeout - now;
 }
 
 /// Whether a clock subscription has reached its deadline after waiting
 /// `elapsed` nanoseconds from the start of the poll.
 fn clockDue(self: *Preview1, clock: abi.SubscriptionClock, elapsed: u64) bool {
-    if (!validClock(clock.id)) return true;
+    if (!validPollClock(clock.id)) return false;
     if (clock.flags & abi.SUBSCRIPTION_CLOCK_ABSTIME == 0) return clock.timeout <= elapsed;
     const raw = self.caps.clockNow(clock.id);
     // With a manual clock no host time passes during sleep; advance it by the
@@ -1769,12 +1792,20 @@ fn doPoll(
     if (count == 0) return error.Inval;
     try checkGuest(mem, in_ptr, @as(u64, count) * 48);
     try checkGuest(mem, out_ptr, @as(u64, count) * 32);
-    const plan = try planPoll(self, mem, in_ptr, count);
-    if (plan.elapsed > 0) {
+    var elapsed: u64 = 0;
+    while (true) {
+        const plan = try planPoll(self, mem, in_ptr, count, elapsed);
+        if (plan.immediate or plan.elapsed == 0) {
+            const emitted = try emitPollEvents(self, mem, in_ptr, out_ptr, count, elapsed);
+            if (emitted > 0) return emitted;
+            continue;
+        }
         const duration: Io.Duration = .{ .nanoseconds = @intCast(plan.elapsed) };
         try io.sleep(duration, .awake);
+        elapsed +|= plan.elapsed;
+        const emitted = try emitPollEvents(self, mem, in_ptr, out_ptr, count, elapsed);
+        if (emitted > 0) return emitted;
     }
-    return emitPollEvents(self, mem, in_ptr, out_ptr, count, plan.elapsed);
 }
 
 fn emitPollEvents(
@@ -3084,5 +3115,134 @@ test "trailing slashes enforce directory semantics on path operations" {
     try expectErrno(
         try invoke(table, "path_unlink_file", &unlink_dir_slash, &memory, @ptrCast(&preview)),
         .ISDIR,
+    );
+}
+
+test "poll_oneoff validates tags and clocks and emits on absolute realtime deadline" {
+    const io = testing.io;
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    // Unknown subscription tag must fail with INVAL.
+    var bad_tag: [48]u8 = undefined;
+    abi.encodeSubscription(&bad_tag, .{
+        .userdata = 1,
+        .tag = 99,
+        .u = .{ .fd_readwrite = .{ .fd = 0 } },
+    });
+    try memory.write(0, &bad_tag);
+    const args_one = [_]u64{ 0, 128, 1, 224 };
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args_one, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+
+    // CPU-time clocks are invalid for poll_oneoff.
+    var cpu_sub: [48]u8 = undefined;
+    abi.encodeSubscription(&cpu_sub, .{
+        .userdata = 2,
+        .tag = abi.EVENTTYPE_CLOCK,
+        .u = .{ .clock = .{
+            .id = abi.CLOCKID_PROCESS_CPUTIME_ID,
+            .timeout = 0,
+            .precision = 0,
+            .flags = 0,
+        } },
+    });
+    try memory.write(0, &cpu_sub);
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args_one, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+
+    // Live absolute realtime deadline always emits at least 1 event.
+    const now_real = caps.clockNow(abi.CLOCKID_REALTIME);
+    var real_sub: [48]u8 = undefined;
+    abi.encodeSubscription(&real_sub, .{
+        .userdata = 0x55,
+        .tag = abi.EVENTTYPE_CLOCK,
+        .u = .{ .clock = .{
+            .id = abi.CLOCKID_REALTIME,
+            .timeout = now_real + 5 * std.time.ns_per_ms,
+            .precision = 0,
+            .flags = abi.SUBSCRIPTION_CLOCK_ABSTIME,
+        } },
+    });
+    try memory.write(0, &real_sub);
+    try expectErrno(
+        try invoke(table, "poll_oneoff", &args_one, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(@as(u32, 1), abi.readU32(try memory.read(224, 4)));
+    try testing.expectEqual(@as(u64, 0x55), abi.decodeEvent(try memory.read(128, 32)).userdata);
+}
+
+test "fd_fdstat_set_flags validates flags and rejects directories" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "x" });
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    // Preopen directory rejects fd_fdstat_set_flags with ISDIR.
+    const dir_set = [_]u64{ 3, abi.FDFLAGS_APPEND };
+    try expectErrno(
+        try invoke(table, "fd_fdstat_set_flags", &dir_set, &memory, @ptrCast(&preview)),
+        .ISDIR,
+    );
+
+    try memory.write(0, "a.txt");
+    const open_args = [_]u64{
+        3, 0, 0, 5, 0, abi.RIGHTS_FD_READ | abi.RIGHTS_FD_FDSTAT_SET_FLAGS, 0, 0, 32,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &open_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const fd = abi.readU32(try memory.read(32, 4));
+
+    // Unknown flag bits fail with INVAL; valid flags succeed.
+    const bad_flags = [_]u64{ fd, 0x0020 };
+    try expectErrno(
+        try invoke(table, "fd_fdstat_set_flags", &bad_flags, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+    const ok_flags = [_]u64{ fd, abi.FDFLAGS_APPEND | abi.FDFLAGS_NONBLOCK };
+    try expectErrno(
+        try invoke(table, "fd_fdstat_set_flags", &ok_flags, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(
+        abi.FDFLAGS_APPEND | abi.FDFLAGS_NONBLOCK,
+        caps.fdAt(fd).?.flags,
+    );
+}
+
+test "writeStrings maps pointer wrap to MemoryOutOfBounds" {
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var a = [_]u8{'a'};
+    var b = [_]u8{'b'};
+    const strings = [_][]u8{ &a, &b };
+    try testing.expectError(
+        error.MemoryOutOfBounds,
+        writeStrings(&memory, 0xFFFF_FFFC, 0, &strings),
+    );
+    try testing.expectError(
+        error.MemoryOutOfBounds,
+        writeStrings(&memory, 0, 0xFFFF_FFFF, &strings),
     );
 }
