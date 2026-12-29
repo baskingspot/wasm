@@ -15,3 +15,8 @@ All notable changes to wasm are recorded here. The format follows
 - `just wast` runs the WAST conformance suite over the vendored spec testsuite, and `just acceptance` runs Zig `wasm32-wasi` and `wasm32-freestanding` guests under `wasm` and `wasm-wasi` through `examples/run.zig` and compares them with native builds.
 - `just bench` runs the interpreter benchmarks through `baskingspot/testingx` v0.6.0 and emits benchfmt rows for `benchstat`, and `just fuzz` mutates seed modules through decode, validate, spawn, and call.
 - `just demo` runs the CLI showcase through `baskingspot/cli` v0.4.0 and is part of `just ci`: `examples/run.zig` is a `wasm-run` CLI where `wasm-run run` executes a WASI command module with `--dir` preopens and `--env` entries under `Limits`, and `wasm-run call` calls an exported function with an `env.log` host import, printed as `[guest] <bytes>`. The `testingx` and `cli` packages are lazy development dependencies that consumers do not fetch.
+
+### Fixed
+
+- `Instance.spawn` retains compiled Module backing immediately. `Module.deinit` after successful or failed spawn no longer recompiles, allocates during teardown, leaks on allocator failure, or invalidates retained funcref imports.
+- Independent host threads can spawn from one immutable Module. Each linked instance graph and its runtime objects remain on one thread.

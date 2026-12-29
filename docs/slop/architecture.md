@@ -56,13 +56,11 @@ live in [wast-scope.md](wast-scope.md).
 - Core lifetime: `Core` is heap-allocated, stable across `Instance` moves, and
   reference counted (`refs` total, `external_refs` roots). It owns the spawn
   `gpa`, `limits`, remaining fuel, index-space arrays, `funcrefs`, dropped
-  flags, `retained_imports`, and defined globals/tables/memory; the `Instance`
-  owns only the value/frame stacks and one external Core reference. When the
-  last reference drops, `Core.destroy` frees all of it, including a compiled
-  module copy made when the Core outlives the caller's `Module`. When the last
-  external root drops while internal references remain, a mark-and-sweep pass
-  collects unreachable Core cycles (e.g. two instances importing each other's
-  tables/functions).
+  flags, `retained_imports`, and defined globals/tables/memory. It also owns a
+  retained `Module` value over shared immutable compiled backing. The
+  `Instance` owns only the value/frame stacks and one external Core reference.
+  `Core.destroy` releases every resource without allocating. A mark-and-sweep
+  pass collects unreachable Core cycles after the last external root drops.
 - `std.Io` convenience for WASI ships in v1 (`Capabilities.initIo`/`bindIo`).
 - Name section: function-name subsection parsed at compile; trap info itself
   stays `(function index, byte offset)`.
@@ -261,9 +259,10 @@ section_offsets: SectionOffsets,         // byte offset per section, for diagnos
 active offset expression. `DataSegment` records `offset_bytes`. `CodeEntry`
 records `body_offset`, `size_offset`, and `end_offset` so diagnostics can point
 at the body and its size field. `ExportEntry` and `ImportEntry` record `offset`
-for diagnostics. `Module` copies the input blob into its arena once at compile,
-so all borrowing slices point into `Module`-owned bytes and the caller may free
-`bytes` immediately after compile.
+for diagnostics. `Module` copies the input blob into shared backing once at
+compile. All borrowing slices point into that backing, and the caller can free
+`bytes`
+immediately after compile.
 
 Size safety: all offsets are `u32` with explicit range checks; a module larger
 than `maxInt(u32)` is `SectionTooLarge`; `code` body lengths must equal the
@@ -356,25 +355,27 @@ to the spec max byte count) and normalized.
 `ConstOp = union(enum) { i32: i32, i64: i64, f32: f32, f64: f64,
 global_get: u32, i32_add, i32_sub, i32_mul, i64_add, i64_sub, i64_mul,
 ref_null, ref_func: u32 }`; `ElemExpr = union(enum) { null_ref, func: u32, global_get: u32 }`.
-`Module` owns `arena` (all raw/validated arrays), `bytes`, `raw`, `validated`,
-and `func_names: []const ?[]const u8` from the name section's function-name
-subsection (duplicate/invalid subsections are ignored, never fatal).
+`Module.compile` allocates shared immutable backing for the arena and an atomic
+reference count. Each `Module` value exposes `bytes`, `raw`, `validated`, and
+`func_names` views into that backing. The name section supplies `func_names`;
+duplicate or invalid subsections are ignored. `Module.deinit` releases the
+backing after the last Module or Core reference drops.
 
 ## Instance and runtime (`Instance.zig`, `interpreter.zig`, `numeric.zig`)
 
-`Instance` borrows its `Module` for its lifetime and owns only the execution
+`Instance` retains its Module's compiled backing and owns only the execution
 stacks (`values`, `frames`), caller-visible state (`trap_info`, `exit_code`),
-and a reference to a heap-allocated, stable `Core`. The Core owns every other
-runtime resource: `gpa`, `limits`, `refs`/`external_refs`, `fuel_remaining`,
-the function/global/table index-space arrays, `funcrefs`, `data_dropped`,
-`elem_dropped`, `retained_imports`, and the defined memory/tables/globals.
+and a reference to a heap-allocated, stable `Core`. The Core owns a `Module`
+value and every other runtime resource: `gpa`, `limits`,
+`refs`/`external_refs`, `fuel_remaining`, the function/global/table index-space
+arrays, `funcrefs`, `data_dropped`, `elem_dropped`, `retained_imports`, and the
+defined memory/tables/globals.
 `Instance` values are returned and stored by value, so owned funcref handles
 point at the stable `Core` and its `funcrefs` slice, not at the `Instance`:
 
 ```zig
 pub const Core = struct {
-    module: *const Module,
-    owned_module: ?*Module = null, // compiled copy if the Core outlives caller's Module
+    module: Module, // retains shared immutable compiled backing
     gpa: Allocator,
     limits: Limits,
     fuel_remaining: u64,
@@ -394,14 +395,13 @@ pub const Core = struct {
     pub fn retainExternal(self: *Core) void; // root: refs += 1, external_refs += 1
     pub fn releaseRef(self: *Core) void;     // internal release; destroy at refs == 0
     pub fn releaseExternal(self: *Core) void; // root release; may run cycle collection
-    pub fn ensureOwnedModule(self: *Core) bool; // compile a Core-owned Module copy
     pub fn resolveFunc(self: *Core, index: u32) ?Resolved;
     pub fn funcRefHandle(self: *Core, index: u32) ?u64;
     pub fn valueToSlot(self: *Core, value: Value) error{TypeMismatch}!u64;
     pub fn slotToValue(self: *const Core, valtype: Valtype, slot: u64) Value;
     pub fn elemSlot(self: *Core, expr: ElemExpr) u64;
     // destroy() (private) frees defined resources, retained imports, arrays,
-    // funcrefs, owned_module, unregisters from live_cores, then self
+    // funcrefs, releases the Module, unregisters from live_cores, then self
 };
 ```
 
@@ -420,15 +420,17 @@ memories whose `owner` is non-null and not this Core, and for `wasm_func`
 targets. `destroy` sets `destroying`, deinits and destroys defined globals,
 memory, and tables (their deinits release handles from other Cores), releases
 each `retained_imports` entry with `releaseRef` and deinits the list, frees the
-index-space arrays and dropped flags, frees `funcrefs`, deinits and destroys
-`owned_module` if present, unregisters the Core from `live_cores`, then
-destroys the Core itself. Execution stacks are not in the Core and are freed
-by `Instance.deinit`. `ensureOwnedModule` compiles a fresh copy of the module
-bytes from `gpa` (once) and points `module` at it so the Core remains valid
-after the embedder drops its `Module`; it returns false on allocation failure.
+index-space arrays and dropped flags, frees `funcrefs`, releases its retained
+`Module`, unregisters the Core from `live_cores`, then destroys the Core.
+Execution stacks are not in the Core and are freed by `Instance.deinit`.
+Spawn retains the Module's existing compiled backing. Teardown never compiles
+or allocates, including when escaped handles keep a failed spawn alive.
 
-Cycle collection: every completed Core is registered in the global
-`live_cores` list when spawn reaches `core_ready`. A Core with
+Cycle collection: every completed Core is registered in the thread-local
+`live_cores` list when spawn reaches `core_ready`. Independent instance graphs
+can run on independent host threads. A linked Core graph and its runtime
+memory, tables, and globals stay on one thread. One immutable Module can retain
+and release its atomic backing references from concurrent spawns. A Core with
 `external_refs > 0` is a root; reachability follows internal edges --
 `retained_imports` and foreign owned handles stored in the Core's defined
 tables and funcref globals. `releaseExternal` decrements `refs` and
@@ -509,27 +511,18 @@ checked at link time: its provider `Core` must be non-null and its
 params and results.
 
 Spawn failure and Core release: allocations made before spawn succeeds are
-tracked in `SpawnState`. Early failures (before `core_ready`, i.e. before
-resource fields are published to the Core and the Core is registered) free
-owned tables/globals/memory, arrays, release any `retained_imports` with
-`releaseRef`, and destroy the `Core` directly in `cleanupSpawnFailure`; no
-handle from this Core can have escaped to an external table/global yet. Once
-`core_ready` is set (before segments and `start`, so handles can land in
-shared tables/globals), cleanup frees the execution stack buffers and releases
-the spawn Instance's external Core reference through the same path as
-`Instance.deinit`: if `core.refs > 1`, first call `ensureOwnedModule` so the
-surviving Core owns its module; on OOM the spawn reference is kept (leaking
-safely rather than leaving dangling handles), otherwise `releaseExternal`
-drops the root reference and any table/global/provider that retained the Core
-keeps it alive until its last release (or cycle collection) destroys it.
+tracked in `SpawnState`. Early failures occur before `core_ready`, resource
+publication, and Core registration. They free owned resources and release the
+retained Module directly in `cleanupSpawnFailure`. No handle from this Core
+can escape to an external table or global before that point. Later cleanup
+frees the execution stacks and releases the spawn Instance's external Core
+reference. Any escaped table, global, or provider reference keeps the Core and
+its compiled backing alive. Final release or cycle collection destroys it.
 There is no Zombie object, retained-table scan, or `Table.retain` hook.
 
 `Instance.deinit` frees the value and frame stacks, then releases its external
-Core reference the same way: if `core.refs > 1`, it first calls
-`ensureOwnedModule`; if that OOMs it leaves the reference held (leaks safely,
-never UAF) and returns, otherwise it calls `core.releaseExternal()`; the last
-reference destroys the Core, and a root release with internal references left
-triggers cycle collection.
+Core reference. The caller can deinit its Module immediately after successful
+or failed spawn. Neither path allocates or depends on caller Module storage.
 
 Call convention (shared stack): `Instance.callFunc` validates args against the
 declared `FuncType` in `validated.func_types`, encodes them into slots via
@@ -1047,10 +1040,9 @@ pass arguments through `-- {{ ARGS }}`.
   providers); host-owned tables/globals and the live Instance count as
   external roots, Core-owned objects and imported providers as internal edges,
   and self-owned handles skip the retain so a Core never retains itself.
-  Failed spawns and `Instance.deinit` share the same release path: if external
-  references remain, the Core first compiles an owned module copy so it can
-  outlive the caller's `Module`, and an OOM on that copy keeps the reference
-  (leaks safely) rather than freeing a Core whose handles are still reachable.
+  Failed spawns and `Instance.deinit` share the same allocation-free release
+  path. Spawn retains the existing immutable compiled backing, so escaped
+  handles never depend on caller Module storage or a teardown recompile.
   When the last external root drops but internal references remain,
   `collectUnreachable` mark-and-sweeps unreachable cycles, clearing edges among
   collected Cores before destroying them. This replaces the earlier
