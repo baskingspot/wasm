@@ -263,20 +263,31 @@ pub fn build(b: *std.Build) void {
     // The fuzz entry point mutates seed modules through decode, validate,
     // spawn, and call. It runs with the standard optimize option (Debug by
     // default) so the safety checks are on.
+    const fuzz_mod = b.createModule(.{
+        .root_source_file = b.path("test/fuzz/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wasm", .module = mod }},
+    });
     const fuzz_step = b.step("fuzz", "Fuzz the decoder, validator, and interpreter");
     const fuzz_exe = b.addExecutable(.{
         .name = "fuzz",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/fuzz/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "wasm", .module = mod }},
-        }),
+        .root_module = fuzz_mod,
     });
     const run_fuzz = b.addRunArtifact(fuzz_exe);
     run_fuzz.setCwd(b.path("."));
     run_fuzz.addPassthruArgs();
     fuzz_step.dependOn(&run_fuzz.step);
+
+    // The fuzz helpers' unit tests run through the same simple runner as the
+    // module suites. The allow-empty flag lets one filter pass to all three
+    // binaries when it only matches one suite.
+    const fuzz_tests = b.addTest(.{ .root_module = fuzz_mod, .test_runner = test_runner });
+    const run_fuzz_tests = b.addRunArtifact(fuzz_tests);
+    run_fuzz_tests.setCwd(b.path("."));
+    run_fuzz_tests.addArg("--allow-empty-filter");
+    run_fuzz_tests.addPassthruArgs();
+    test_step.dependOn(&run_fuzz_tests.step);
 
     // A bounded smoke run of the fuzzer is part of `test`, so the mutation
     // harness cannot rot between full `zig build fuzz` runs.

@@ -70,9 +70,9 @@ No published guide or API reference while the package is incubating. The `//!` a
 
 ## Work on it
 
-Direnv loads the dev shell, which provides Zig 0.17.1 and `wasm-tools`. `just ci` runs what CI runs: `just test`, `just wast`, `just acceptance`, `just demo`, and `just lint`.
+Direnv loads the dev shell, which provides Zig 0.17.1 and `wasm-tools`, plus `qemu-user` on Linux for `just fuzz-x86`. `just ci` runs what CI runs: `just test`, `just wast`, `just acceptance`, `just demo`, `just bench-smoke`, and `just lint`.
 
-`just test` runs the unit tests through `baskingspot/testingx`'s runner, with a filter passed through to both test binaries (`just test -- --filter=Decoder`). `just wast` runs the spec suite, `just acceptance` builds and runs the Zig guests, `just demo` runs the CLI showcase (`examples/run.zig` over the demo guests in `examples/`, checked beat by beat by `examples/demo.zig`), `just fuzz` runs the mutation harness, and `just bench` runs the interpreter benchmarks on testingx's Go-style benchmark engine, printing `benchstat`-compatible rows; [`bench/README.md`](bench/README.md) describes the method.
+`just test` runs the unit tests through `baskingspot/testingx`'s runner, with a filter passed through to the test binaries (`zig build test -- --filter=Decoder`). `just wast` runs the spec suite, `just acceptance` builds and runs the Zig guests, `just demo` runs the CLI showcase (`examples/run.zig` over the demo guests in `examples/`, checked beat by beat by `examples/demo.zig`), `just fuzz` runs the mutation harness, `just fuzz-x86` runs its x86_64 Debug smoke under `qemu-user`, and `just bench` runs the interpreter benchmarks on testingx's Go-style benchmark engine, printing `benchstat`-compatible rows; `just bench-smoke` runs them once as a gate, and [`bench/README.md`](bench/README.md) describes the method.
 
 ## License
 

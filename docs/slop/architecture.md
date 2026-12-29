@@ -918,9 +918,10 @@ embedder reads `exitCode()`.
   `[guest] hello from wasm` and `result: i64 5`; E calls `plugin.wasm spin`
   under `--fuel 500` and expects a nonzero exit with `trap: FuelExhausted`.
 - Test plan: unit tests colocated in each file (`zig build test`), both module
-  test binaries running through `baskingspot/testingx` v0.6.0's simple test
-  runner (`--allow-empty-filter` plus passthrough args); fuzz smoke in `test`
-  (300 iterations, the built-in exe runner); full mutation fuzzing in
+  test binaries and the `test/fuzz/main.zig` helper test binary running through
+  `baskingspot/testingx` v0.6.0's simple test runner (`--allow-empty-filter`
+  plus passthrough args); fuzz smoke in `test` (300 iterations, the built-in
+  exe runner); full mutation fuzzing in
   `test/fuzz/` (fixed-seed PRNG over a seed corpus plus random/truncated
   buffers; decode -> validate -> spawn -> call under fixed limits; only
   error/trap returns are acceptable; leak-checked under
@@ -947,7 +948,7 @@ embedder reads `exitCode()`.
   directly. The core still does no I/O, reads no clock, and takes no allocator
   except at instantiation.
 - `baskingspot/testingx` v0.6.0: `.lazy = true`, developer-only. Provides the
-  simple test runner both module test binaries run through, and the Go-style
+  simple test runner the three test binaries run through, and the Go-style
   benchmark engine behind `just bench` (`testingx.addBench`).
 - `baskingspot/cli` v0.4.0: `.lazy = true`, developer-only. `examples/run.zig`
   imports it for argument parsing (`cli.Args`, `cli.Option.is`/`isSwitch`,
@@ -970,14 +971,15 @@ Every step that needs `cli` (`examples/run.zig`, the acceptance run, and the
 demo) stays inside `if (cli_dep) |dep| { ... }`; unwraps outside that block
 would panic on the first configure pass.
 
-- `test`: both module test binaries (`b.addTest` on the exported modules) run
-  through testingx's simple runner (`.{ .path = dep.path("src/runner.zig"),
+- `test`: both module test binaries (`b.addTest` on the exported modules) and
+  the fuzz helper tests (`b.addTest` on `test/fuzz/main.zig`) run through
+  testingx's simple runner (`.{ .path = dep.path("src/runner.zig"),
   .mode = .simple }`) with `--allow-empty-filter` and `addPassthruArgs()`, so
-  one filter can be forwarded to both suites (`zig build test --
+  one filter can be forwarded to all three suites (`zig build test --
   --filter=Decoder`; test output is plain text on stderr), plus a bounded fuzz
   smoke run of the fuzz executable with `--iterations 300`; `test_step`
-  depends on all three. `zig build test --summary all` reports 216 unit tests
-  (170 + 46) and the fuzz summary. The fuzz smoke stays a built-in runner
+  depends on all four. `zig build test --summary all` reports 218 unit tests
+  (170 + 46 + 2) and the fuzz summary. The fuzz smoke stays a built-in runner
   executable, not testingx.
 - `wast`: builds `test/wast/main.zig` against the shared `wasm` module, runs it
   with cwd at the repo root and passthrough args (`zig build wast -- <paths>`,
@@ -1005,14 +1007,18 @@ would panic on the first configure pass.
   metrics.
 - `fuzz`: builds `test/fuzz/main.zig` with the shared module and the standard
   `-Doptimize` (Debug by default, safety checks on), runs with passthrough args
-  (`just fuzz --iterations 10000`).
+  (`just fuzz --iterations 10000`). The helper tests in the same file run in
+  `test`; `just fuzz-x86` runs the 300-iteration Debug smoke for
+  `-Dtarget=x86_64-linux -fqemu`, the target CI runs natively, with
+  `qemu-user` from the dev shell.
 
 `justfile` is the command interface: `just test`, `just wast [paths...]`,
-`just acceptance`, `just demo`, `just bench [args...]`, `just fuzz [args...]`,
-`just lint` (ziglint, ziglint fmt --check, nix fmt --ci, oxfmt --check,
-actionlint, zizmor, just --fmt --check), `just fmt`, and `just ci` (`test wast
-acceptance demo lint`). The variadic recipes pass arguments through `-- {{
-ARGS }}`.
+`just acceptance`, `just demo`, `just bench [args...]`, `just bench-smoke`
+(every benchmark in a short 8x pass, without measuring), `just fuzz
+[args...]`, `just fuzz-x86`, `just lint` (ziglint, ziglint fmt --check, nix fmt
+--ci, oxfmt --check, actionlint, zizmor, just --fmt --check), `just fmt`, and
+`just ci` (`test wast acceptance demo bench-smoke lint`). The variadic recipes
+pass arguments through `-- {{ ARGS }}`.
 
 ## Open-decision rationale (recorded)
 

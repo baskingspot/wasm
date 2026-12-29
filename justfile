@@ -30,10 +30,20 @@ demo:
 bench *ARGS:
     zig build bench -- {{ ARGS }}
 
+[doc("Run every benchmark once: proves the suite builds and runs, without measuring")]
+[group("bench")]
+bench-smoke:
+    zig build bench -- --benchtime=8x --count=1 --no-env
+
 [doc("Fuzz the decoder, validator, and interpreter with deterministic mutation of seed modules; args pass to the binary: just fuzz --iterations 10000")]
 [group("test")]
 fuzz *ARGS:
     zig build fuzz -- {{ ARGS }}
+
+[doc("Run the x86_64 Debug fuzz smoke under qemu-user, the Debug smoke CI runs natively on its x86_64 host")]
+[group("test")]
+fuzz-x86:
+    zig build fuzz -Dtarget=x86_64-linux -Doptimize=Debug -fqemu -- --iterations 300
 
 [doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]
@@ -54,6 +64,6 @@ fmt:
     oxfmt README.md AGENTS.md CHANGELOG.md test/acceptance/README.md docs/slop .github
     just --fmt
 
-[doc("Everything CI runs: the tests, conformance, acceptance, demo, and lint")]
+[doc("Everything CI runs: the tests, conformance, acceptance, demo, benchmark smoke, and lint")]
 [group("ci")]
-ci: test wast acceptance demo lint
+ci: test wast acceptance demo bench-smoke lint

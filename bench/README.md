@@ -29,6 +29,7 @@ to week. The recorded run is
 ```sh
 just bench                                       # default: 1s per benchmark
 just bench --benchtime=250ms --filter=Numeric     # one fixture, short
+just bench-smoke                                  # smoke: every benchmark, 8 iterations each
 just bench -- --benchtime=8x --count=1           # smoke: 8 iterations each
 zig build bench -- --benchtime=8x --count=1
 ```

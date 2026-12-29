@@ -17,6 +17,7 @@
       # init` writes the manifest, so `fallback` is the line to start from.
       imports = with inputs.baskingspot.flakeModules; [
         base
+        docs
         (zig.fromBuildZon {
           file = ./build.zig.zon;
           fallback = "0.17";
@@ -24,19 +25,30 @@
       ];
 
       perSystem =
-        { pkgs, config, ... }:
+        {
+          pkgs,
+          lib,
+          config,
+          ...
+        }:
         {
           devShells.default = pkgs.mkShell {
             inputsFrom = [
               config.devShells.base
+              config.devShells.docs
               config.devShells.zig
             ];
 
             # Project-specific tools. wasm-tools assembles the text modules
-            # the WAST runner executes.
-            packages = with pkgs; [
-              wasm-tools
-            ];
+            # the WAST runner executes. qemu-user runs the x86_64 Debug fuzz
+            # smoke (`just fuzz-x86`) on an aarch64 host; it builds only on
+            # Linux hosts.
+            packages =
+              with pkgs;
+              [
+                wasm-tools
+              ]
+              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.qemu-user ];
           };
         };
     };
