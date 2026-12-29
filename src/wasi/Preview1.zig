@@ -629,10 +629,13 @@ fn pathOpen(call: *Call) Trap!void {
         .fdflags = @truncate(argU32(call, 7)),
         .follow = argU32(call, 1) & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0,
     };
-    const entry = openEntry(self, io, dir_fd, dir_entry, path, request) catch |err| {
+    var entry = openEntry(self, io, dir_fd, dir_entry, path, request) catch |err| {
         return fail(call, err);
     };
-    const new_fd = self.caps.allocFd(entry) catch |err| return fail(call, err);
+    const new_fd = self.caps.allocFd(entry) catch |err| {
+        entry.close(io);
+        return fail(call, err);
+    };
     errdefer _ = self.caps.closeFd(new_fd);
     writeU32(mem, argU32(call, 8), new_fd) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
@@ -987,10 +990,7 @@ fn splitParent(
             return .{ .parent = handle, .leaf = leaf_storage[0..component.len] };
         }
         if (component.len != 0 and !std.mem.eql(u8, component, ".")) {
-            const child = openChildDir(io, handle.dir, component) catch |err| {
-                handle.deinit(io);
-                return err;
-            };
+            const child = try openChildDir(io, handle.dir, component);
             handle.deinit(io);
             handle = .{ .dir = child, .ownership = .owned };
         }
@@ -1470,6 +1470,7 @@ fn openFileWithin(
         .allow_directory = true,
         .follow_symlinks = request.follow,
     });
+    errdefer file.close(io);
     if (request.oflags & abi.OFLAGS_TRUNC != 0 and wants_write) try file.setLength(io, 0);
     return file;
 }
@@ -2645,4 +2646,60 @@ test "wasi handlers trap HostTrap instead of panicking on mismatched Call" {
     const bad_exit_type: FuncType = .{ .params = &bad_exit_params, .results = &no_results };
     var exit_call: Call = .init(&bad_exit_type, &wrong_args, &memory, @ptrCast(&preview), null);
     try testing.expectError(error.HostTrap, proc_exit.func.?(&exit_call));
+}
+
+test "path_open closes host fds on allocFd quota, OOB result, and splitParent errors" {
+    const builtin = @import("builtin");
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "target.txt", .data = "ok" });
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    try memory.write(0, "target.txt");
+    try memory.write(32, "missing_dir/target.txt");
+
+    const before_file = try tmp.dir.openFile(io, "target.txt", .{});
+    const expected_fd = before_file.handle;
+    before_file.close(io);
+
+    // OOB out-fd pointer triggers errdefer closeFd.
+    const oob_open = [_]u64{ 3, 0, 0, 10, 0, abi.RIGHTS_FD_READ, 0, 0, 0x1_0000 };
+    try testing.expectError(
+        error.MemoryOutOfBounds,
+        invoke(table, "path_open", &oob_open, &memory, @ptrCast(&preview)),
+    );
+
+    // Missing intermediate directory exercises splitParent error cleanup.
+    const missing_open = [_]u64{ 3, 0, 32, 22, 0, abi.RIGHTS_FD_READ, 0, 0, 64 };
+    try expectErrno(
+        try invoke(table, "path_open", &missing_open, &memory, @ptrCast(&preview)),
+        .NOENT,
+    );
+
+    // Fill the descriptor table to max_fds so allocFd fails with MFILE.
+    try caps.fds.ensureTotalCapacity(caps.gpa, Capabilities.max_fds);
+    while (caps.fds.items.len < Capabilities.max_fds) {
+        try caps.fds.append(caps.gpa, Fd.standard(.stdin));
+    }
+    const quota_open = [_]u64{ 3, 0, 0, 10, 0, abi.RIGHTS_FD_READ, 0, 0, 64 };
+    try expectErrno(
+        try invoke(table, "path_open", &quota_open, &memory, @ptrCast(&preview)),
+        .MFILE,
+    );
+
+    if (builtin.os.tag != .windows) {
+        const after_file = try tmp.dir.openFile(io, "target.txt", .{});
+        defer after_file.close(io);
+        try testing.expectEqual(expected_fd, after_file.handle);
+    }
 }
