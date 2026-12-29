@@ -286,8 +286,6 @@ align.wast:280	text-format (module quote ...)
 align.wast:286	text-format (module quote ...)
 align.wast:292	text-format (module quote ...)
 align.wast:298	text-format (module quote ...)
-align.wast:967	3.0 memop flags encoding (v1 reports alignment error)
-align.wast:986	3.0 memop flags encoding (v1 reports alignment error)
 align.wast:1016	64-bit offset/align text form rejected by wasm-tools
 binary.wast:1237	typed-ref/GC (s33 ref type)
 binary.wast:1246	typed-ref/GC (s33 ref type)

@@ -420,6 +420,7 @@ pub fn isDecodeError(err: anyerror) bool {
         error.BadUtf8,
         error.BadElemKind,
         error.BadDataKind,
+        error.BadMemArg,
         error.BadOpcode,
         error.BadConstExpr,
         error.CodeSizeMismatch,

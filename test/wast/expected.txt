@@ -2,7 +2,7 @@
 # Paths match docs/slop/wast-skip.txt. `just wast` fails when a script differs
 # from its line here. When a change is intended, copy the line the run prints.
 address.wast	259	1
-align.wast	116	49
+align.wast	118	47
 binary-leb128.wast	91	0
 binary.wast	127	2
 block.wast	208	15

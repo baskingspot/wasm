@@ -11,7 +11,7 @@ Status: v1 scope classification of the vendored `test/testsuite/` corpus (297 `.
 | File-level skipped files             |   214 |
 | In-scope files with line-level skips |    44 |
 | In-scope files with no skips         |    39 |
-| Line-level skip entries              |  2699 |
+| Line-level skip entries              |  2697 |
 
 All 297 files are classified exactly once: 214 file-level skips plus 83 in-scope files.
 
@@ -164,7 +164,7 @@ utf8-invalid-encoding.wast
 
 ## Line-level skips
 
-2699 entries across 44 in-scope files (39 in-scope files run clean). Reason classes overlap when a case needs several features:
+2697 entries across 44 in-scope files (39 in-scope files run clean). Reason classes overlap when a case needs several features:
 
 | Reason class                            |                                        Entries |
 | --------------------------------------- | ---------------------------------------------: |
@@ -180,7 +180,7 @@ Per-file line-level counts:
 | File                         | Entries |
 | ---------------------------- | ------: |
 | `address.wast`               |       1 |
-| `align.wast`                 |      49 |
+| `align.wast`                 |      47 |
 | `binary.wast`                |       2 |
 | `block.wast`                 |      15 |
 | `br.wast`                    |       1 |
@@ -262,9 +262,6 @@ follows core 2.0:
   `global.wast:373`, `global.wast:374`: 3.0 allows `global.get` of a defined
   immutable global inside a constant expression; v1 follows core 2.0, where
   only imported immutable globals are valid.
-- `align.wast:967`, `align.wast:986`: 3.0 multi-memory memop flags encoding.
-  The 3.0 binary format classifies the flags byte as malformed; v1 decodes the
-  memory index bits and reports a validation alignment error instead.
 - `align.wast:1016`: the `offset=0xFFFF_FFFF_FFFF_FFFF
   align=0x8000_0000_0000_0000` text form is rejected by `wasm-tools parse`,
   so the `assert_invalid` case cannot be assembled.
