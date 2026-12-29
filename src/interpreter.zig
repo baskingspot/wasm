@@ -915,27 +915,27 @@ fn makeFn(
 
 /// Single-function module exporting function 0 as `run`.
 fn runHarness(funcs: []const ValidatedFn, func_types: []const FuncType) InstanceModule.TestHarness {
-    return .{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{ .name = "run", .kind = .func, .index = 0, .offset = 0 }},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
-        },
-        .funcs = funcs,
-        .func_types = func_types,
+    var harness: InstanceModule.TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{ .name = "run", .kind = .func, .index = 0, .offset = 0 }},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
     };
+    harness.funcs = funcs;
+    harness.func_types = func_types;
+    return harness;
 }
 
 test "i32 add loop: block, loop, br_if, br, local.get/set and fuel" {
@@ -1097,27 +1097,27 @@ test "call and return copy results down to the caller frame" {
         makeFn(&add_code, &.{}, 2, 2, 1),
         makeFn(&caller_code, &.{}, 0, 0, 1),
     };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{},
-            .imports = &.{},
-            .func_type_indices = &.{ 0, 1 },
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{ .name = "run", .kind = .func, .index = 1, .offset = 0 }},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
-        },
-        .funcs = &funcs,
-        .func_types = &func_types,
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{},
+        .imports = &.{},
+        .func_type_indices = &.{ 0, 1 },
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{ .name = "run", .kind = .func, .index = 1, .offset = 0 }},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &func_types;
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1133,27 +1133,27 @@ test "call depth exhaustion traps at the calling instruction" {
         bare(.end, 22),
     };
     const funcs = [_]ValidatedFn{makeFn(&code, &targets, 0, 0, 0)};
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
-        },
-        .funcs = &funcs,
-        .func_types = &.{void_type},
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &.{void_type};
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{
         .limits = .{ .max_call_depth = 4 },
     });
@@ -1200,30 +1200,30 @@ test "call_indirect resolves through the table and checks the type" {
         .init = .{ .funcs = &.{0} },
         .offset_bytes = 0,
     }};
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &func_types,
-            .imports = &.{},
-            .func_type_indices = &.{ 0, 1 },
-            .tables = &table_type,
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{ .name = "run", .kind = .func, .index = 1, .offset = 0 }},
-            .start = null,
-            .elements = &raw_elem,
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
-        },
-        .funcs = &funcs,
-        .func_types = &func_types,
-        .elem_offsets = &elem_offsets,
-        .elem_inits = &elem_inits,
-        .table_types = &table_type,
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &func_types,
+        .imports = &.{},
+        .func_type_indices = &.{ 0, 1 },
+        .tables = &table_type,
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{ .name = "run", .kind = .func, .index = 1, .offset = 0 }},
+        .start = null,
+        .elements = &raw_elem,
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &func_types;
+    harness.elem_offsets = &elem_offsets;
+    harness.elem_inits = &elem_inits;
+    harness.table_types = &table_type;
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1281,33 +1281,33 @@ test "memory load, store, size, grow and bounds traps" {
         makeFn(&grow, &.{}, 0, 0, 1),
         makeFn(&oob, &.{}, 0, 0, 1),
     };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{},
-            .imports = &.{},
-            .func_type_indices = &.{ 0, 1, 2 },
-            .tables = &.{},
-            .memories = &memory,
-            .globals = &.{},
-            .exports = &.{
-                .{ .name = "round_trip", .kind = .func, .index = 0, .offset = 0 },
-                .{ .name = "grow", .kind = .func, .index = 1, .offset = 0 },
-                .{ .name = "oob", .kind = .func, .index = 2, .offset = 0 },
-                .{ .name = "mem", .kind = .memory, .index = 0, .offset = 0 },
-            },
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{},
+        .imports = &.{},
+        .func_type_indices = &.{ 0, 1, 2 },
+        .tables = &.{},
+        .memories = &memory,
+        .globals = &.{},
+        .exports = &.{
+            .{ .name = "round_trip", .kind = .func, .index = 0, .offset = 0 },
+            .{ .name = "grow", .kind = .func, .index = 1, .offset = 0 },
+            .{ .name = "oob", .kind = .func, .index = 2, .offset = 0 },
+            .{ .name = "mem", .kind = .memory, .index = 0, .offset = 0 },
         },
-        .funcs = &funcs,
-        .func_types = &func_types,
-        .memory_types = &memory,
-    }).module();
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &func_types;
+    harness.memory_types = &memory;
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1356,28 +1356,28 @@ test "table get, set, grow, fill, init, copy and drop" {
         bare(.end, 17),
     };
     const funcs = [_]ValidatedFn{makeFn(&probe, &.{}, 0, 0, 1)};
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &table_type,
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{ .name = "probe", .kind = .func, .index = 0, .offset = 0 }},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
-        },
-        .funcs = &funcs,
-        .func_types = &.{size_type},
-        .table_types = &table_type,
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &table_type,
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{ .name = "probe", .kind = .func, .index = 0, .offset = 0 }},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &.{size_type};
+    harness.table_types = &table_type;
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1404,33 +1404,33 @@ test "host call passes arguments, writes results and can request exit" {
     };
     const func_types = [_]FuncType{ log_type, exit_type, wrapper_type };
     const funcs = [_]ValidatedFn{makeFn(&wrapper_code, &.{}, 0, 0, 1)};
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &func_types,
-            .imports = &.{
-                .{ .module = "env", .name = "double", .desc = .{ .func = 0 }, .offset = 0 },
-                .{ .module = "env", .name = "quit", .desc = .{ .func = 1 }, .offset = 0 },
-            },
-            .func_type_indices = &.{2},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{
-                .{ .name = "run", .kind = .func, .index = 2, .offset = 0 },
-                .{ .name = "quit", .kind = .func, .index = 1, .offset = 0 },
-            },
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 2,
-            .section_offsets = .empty,
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &func_types,
+        .imports = &.{
+            .{ .module = "env", .name = "double", .desc = .{ .func = 0 }, .offset = 0 },
+            .{ .module = "env", .name = "quit", .desc = .{ .func = 1 }, .offset = 0 },
         },
-        .funcs = &funcs,
-        .func_types = &func_types,
-    }).module();
+        .func_type_indices = &.{2},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{
+            .{ .name = "run", .kind = .func, .index = 2, .offset = 0 },
+            .{ .name = "quit", .kind = .func, .index = 1, .offset = 0 },
+        },
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 2,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &func_types;
+    var module = harness.module();
 
     var counter: u32 = 0;
     const bindings = [_]Import{
@@ -1476,32 +1476,32 @@ test "host trap reports the calling instruction and clears trap info per call" {
         bare(.end, 56),
     };
     const funcs = [_]ValidatedFn{makeFn(&wrapper, &.{}, 0, 0, 0)};
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{empty_type},
-            .imports = &.{.{
-                .module = "env",
-                .name = "boom",
-                .desc = .{ .func = 0 },
-                .offset = 0,
-            }},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{ .name = "run", .kind = .func, .index = 1, .offset = 0 }},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 1,
-            .section_offsets = .empty,
-        },
-        .funcs = &funcs,
-        .func_types = &.{ empty_type, empty_type },
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{empty_type},
+        .imports = &.{.{
+            .module = "env",
+            .name = "boom",
+            .desc = .{ .func = 0 },
+            .offset = 0,
+        }},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{ .name = "run", .kind = .func, .index = 1, .offset = 0 }},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 1,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &.{ empty_type, empty_type };
+    var module = harness.module();
     const bindings = [_]Import{.{ .module = "env", .name = "boom", .func = &hostTrap }};
     var inst: Instance = try .spawn(testing.allocator, &module, .{ .imports = &bindings });
     defer inst.deinit();
@@ -1524,30 +1524,30 @@ test "trap info is cleared at the start of each call" {
         makeFn(&code, &.{}, 0, 0, 1),
         makeFn(&ok_code, &.{}, 0, 0, 1),
     };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{},
-            .imports = &.{},
-            .func_type_indices = &.{ 0, 1 },
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{
-                .{ .name = "div", .kind = .func, .index = 0, .offset = 0 },
-                .{ .name = "ok", .kind = .func, .index = 1, .offset = 0 },
-            },
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .empty,
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{},
+        .imports = &.{},
+        .func_type_indices = &.{ 0, 1 },
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{
+            .{ .name = "div", .kind = .func, .index = 0, .offset = 0 },
+            .{ .name = "ok", .kind = .func, .index = 1, .offset = 0 },
         },
-        .funcs = &funcs,
-        .func_types = &.{ div_type, div_type },
-    }).module();
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &funcs;
+    harness.func_types = &.{ div_type, div_type };
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{ .limits = .{ .fuel = 100 } });
     defer inst.deinit();
 

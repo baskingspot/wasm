@@ -60,7 +60,7 @@ pub const ElemSegment = struct {
     /// declarative.
     offset_bytes: u32,
 
-    pub fn init(mode: ElemMode, elem_type: Valtype, init_values: ElemInit) ElemSegment {
+    pub fn fromParts(mode: ElemMode, elem_type: Valtype, init_values: ElemInit) ElemSegment {
         return .{
             .mode = mode,
             .table_index = 0,

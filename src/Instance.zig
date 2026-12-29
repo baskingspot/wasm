@@ -1,15 +1,18 @@
 //! Runtime instance: linked imports, index spaces, linear memory, tables,
 //! globals, and the shared value and frame stacks the interpreter runs on.
 //!
-//! An instance borrows its `Module` for its lifetime and owns every allocation
-//! made from the spawn `gpa`; `deinit` releases them. Imported memories,
-//! tables, and globals stay owned by the embedder.
+//! An instance retains its Module's immutable compiled backing and owns every
+//! allocation made from the spawn `gpa`; `deinit` releases them without
+//! allocating. Imported memories, tables, and globals stay owned by the
+//! embedder.
 
 const std = @import("std");
+const atomic = std.atomic;
 const assert = std.debug.assert;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
+const Thread = std.Thread;
 
 const Call = @import("Call.zig");
 const Funcref = @import("Funcref.zig");
@@ -116,8 +119,24 @@ pub const WasmResolved = struct {
     func_type: FuncType,
 };
 
-var live_cores: ?*Core = null;
-var in_gc: bool = false;
+// Core graphs are confined to one host thread. Independent threads have
+// independent collector state, so unrelated instances never race here.
+threadlocal var live_cores: ?*Core = null;
+threadlocal var in_gc: bool = false;
+threadlocal var execution_depth: u32 = 0;
+threadlocal var execution_dirty: bool = false;
+
+fn enterExecution() void {
+    execution_depth += 1;
+}
+
+fn leaveExecution() void {
+    assert(execution_depth > 0);
+    execution_depth -= 1;
+    if (execution_depth != 0 or !execution_dirty) return;
+    execution_dirty = false;
+    collectUnreachable();
+}
 
 fn registerCore(core: *Core) void {
     core.gc_prev = null;
@@ -255,11 +274,9 @@ fn coreReleaseOpaque(context: *anyopaque, external: bool) void {
 /// lifetime of the instance. The Core is reference counted: the owning
 /// Instance holds one reference, and tables/globals holding this Core's owned
 /// handles hold additional references. When the last reference drops,
-/// `destroy` frees every runtime resource and the owned module copy (if any).
+/// `destroy` frees every runtime resource and releases the compiled backing.
 pub const Core = struct {
-    module: *const Module,
-    /// Heap copy of the module for Cores that outlive the caller's `Module`.
-    owned_module: ?*Module = null,
+    module: Module,
     gpa: Allocator,
     limits: Limits,
     fuel_remaining: u64,
@@ -272,18 +289,51 @@ pub const Core = struct {
     elem_dropped: []bool,
     /// Provider Cores retained for imported tables/globals/memories and
     /// wasm-function bindings. Released in `destroy` after own resources.
-    retained_imports: std.ArrayList(*Core) = .empty,
-    refs: u32 = 1,
+    retained_imports: std.ArrayList(*Core),
+    refs: u32,
     /// References rooted outside the Core graph: the Instance and host-owned
     /// tables/globals. A Core with `external_refs == 0` is only reachable
     /// through internal edges and may be collected when in a cycle.
-    external_refs: u32 = 1,
-    destroying: bool = false,
-    gc_prev: ?*Core = null,
-    gc_next: ?*Core = null,
-    gc_mark: bool = false,
-    gc_queue_next: ?*Core = null,
-    gc_collecting: bool = false,
+    external_refs: u32,
+    destroying: bool,
+    gc_prev: ?*Core,
+    gc_next: ?*Core,
+    gc_mark: bool,
+    gc_queue_next: ?*Core,
+    gc_collecting: bool,
+
+    pub fn init(
+        module: *const Module,
+        gpa: Allocator,
+        limits: Limits,
+        tables: []*Table,
+        globals: []*Global,
+        funcs: []FuncEntry,
+        funcrefs: []Funcref.Obj,
+    ) Core {
+        return .{
+            .module = module.retain(),
+            .gpa = gpa,
+            .limits = limits,
+            .fuel_remaining = limits.fuel,
+            .memory_ptr = null,
+            .tables = tables,
+            .globals = globals,
+            .funcs = funcs,
+            .funcrefs = funcrefs,
+            .data_dropped = &.{},
+            .elem_dropped = &.{},
+            .retained_imports = .empty,
+            .refs = 1,
+            .external_refs = 1,
+            .destroying = false,
+            .gc_prev = null,
+            .gc_next = null,
+            .gc_mark = false,
+            .gc_queue_next = null,
+            .gc_collecting = false,
+        };
+    }
 
     pub fn retainRef(self: *Core) void {
         if (self.destroying) return;
@@ -300,7 +350,12 @@ pub const Core = struct {
         if (self.destroying) return;
         assert(self.refs > 0);
         self.refs -= 1;
-        if (self.refs == 0) self.destroy();
+        if (self.refs != 0) return;
+        if (execution_depth == 0) {
+            self.destroy();
+        } else {
+            execution_dirty = true;
+        }
     }
 
     pub fn releaseExternal(self: *Core) void {
@@ -310,24 +365,19 @@ pub const Core = struct {
         self.refs -= 1;
         self.external_refs -= 1;
         if (self.refs == 0) {
-            self.destroy();
+            if (execution_depth == 0) {
+                self.destroy();
+            } else {
+                execution_dirty = true;
+            }
             return;
         }
-        if (self.external_refs == 0 and !in_gc) collectUnreachable();
-    }
-
-    /// Makes sure `module` points at a Core-owned copy so the Core can outlive
-    /// the embedder's original `Module`. Returns false on allocation failure.
-    pub fn ensureOwnedModule(self: *Core) bool {
-        if (self.owned_module != null) return true;
-        const owned = self.gpa.create(Module) catch return false;
-        owned.* = Module.compile(self.gpa, self.module.bytes, .{}) catch {
-            self.gpa.destroy(owned);
-            return false;
-        };
-        self.owned_module = owned;
-        self.module = owned;
-        return true;
+        if (self.external_refs != 0) return;
+        if (execution_depth == 0) {
+            if (!in_gc) collectUnreachable();
+        } else {
+            execution_dirty = true;
+        }
     }
 
     fn destroy(self: *Core) void {
@@ -366,11 +416,7 @@ pub const Core = struct {
         gpa.free(self.funcrefs);
         gpa.free(self.data_dropped);
         gpa.free(self.elem_dropped);
-        if (self.owned_module) |module| {
-            module.deinit();
-            gpa.destroy(module);
-            self.owned_module = null;
-        }
+        self.module.deinit();
         unregisterCore(self);
         gpa.destroy(self);
     }
@@ -480,6 +526,8 @@ trap_info: TrapInfo,
 exit_code: ?u32,
 core: *Core,
 funcrefs: []Funcref.Obj,
+result_handles: [max_results]u64,
+result_count: u8,
 
 /// Allocations owned by an in-progress `spawn`. On early errors
 /// `cleanupSpawnFailure` frees them directly; once the Core is complete,
@@ -488,7 +536,6 @@ funcrefs: []Funcref.Obj,
 const SpawnState = struct {
     gpa: Allocator,
     raw: *const RawModule,
-    module: *const Module,
     limits: Limits,
     funcs: ?[]FuncEntry = null,
     tables: ?[]*Table = null,
@@ -513,15 +560,7 @@ fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
     if (state.values) |buf| gpa.free(buf);
 
     if (state.core_ready) {
-        const core = state.core.?;
-        if (core.refs > 1) {
-            if (!core.ensureOwnedModule()) {
-                // OOM: keep the spawn reference so the Core is never freed
-                // while tables/globals still point at its handles.
-                return;
-            }
-        }
-        core.releaseExternal();
+        state.core.?.releaseExternal();
         return;
     }
 
@@ -552,6 +591,7 @@ fn cleanupSpawnFailure(state: *SpawnState, inst: *Instance) void {
     if (state.core) |core| {
         for (core.retained_imports.items) |target| target.releaseRef();
         core.retained_imports.deinit(core.gpa);
+        core.module.deinit();
         gpa.destroy(core);
     }
     if (state.funcrefs) |buf| gpa.free(buf);
@@ -568,7 +608,6 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
     var state: SpawnState = .{
         .gpa = gpa,
         .raw = raw,
-        .module = module,
         .limits = limits,
     };
     var inst: Instance = undefined;
@@ -588,23 +627,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 
     const core = try gpa.create(Core);
     state.core = core;
-    core.* = .{
-        .module = module,
-        .owned_module = null,
-        .gpa = gpa,
-        .limits = limits,
-        .fuel_remaining = limits.fuel,
-        .memory_ptr = null,
-        .tables = tables,
-        .globals = globals,
-        .funcs = funcs,
-        .funcrefs = funcrefs,
-        .data_dropped = &.{},
-        .elem_dropped = &.{},
-        .retained_imports = .empty,
-        .refs = 1,
-        .external_refs = 1,
-    };
+    core.* = .init(module, gpa, limits, tables, globals, funcs, funcrefs);
     for (funcrefs, 0..) |*slot, i| {
         slot.* = .{
             .instance = @ptrCast(core),
@@ -615,7 +638,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 
     inst = .{
         .gpa = gpa,
-        .module = module,
+        .module = &core.module,
         .limits = limits,
         .memory_ptr = null,
         .tables = tables,
@@ -627,10 +650,12 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .sp = 0,
         .frames = &.{},
         .fp = 0,
-        .trap_info = .{},
+        .trap_info = .zero,
         .exit_code = null,
         .core = core,
         .funcrefs = funcrefs,
+        .result_handles = @splat(0),
+        .result_count = 0,
     };
 
     try inst.linkImports(raw, options);
@@ -693,18 +718,10 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 
 pub fn deinit(self: *Instance) void {
     const gpa = self.gpa;
+    self.releaseResults();
     gpa.free(self.values);
     gpa.free(self.frames);
-    const core = self.core;
-    if (core.refs > 1) {
-        if (!core.ensureOwnedModule()) {
-            // OOM: keep our reference so the Core is not destroyed while
-            // external tables/globals still reference its handles.
-            self.* = undefined;
-            return;
-        }
-    }
-    core.releaseExternal();
+    self.core.releaseExternal();
     self.* = undefined;
 }
 
@@ -725,14 +742,14 @@ pub fn call(self: *Instance, name: []const u8, args: anytype) CallError!Results 
 }
 
 pub fn callValues(self: *Instance, name: []const u8, args: []const Value) CallError!Results {
-    self.trap_info = .{};
+    self.trap_info = .zero;
     const entry = self.findExport(name) orelse return error.UnknownExport;
     if (entry.kind != .func) return error.ExportNotFunction;
     return self.callFunc(entry.index, args);
 }
 
 pub fn callFunc(self: *Instance, func_index: u32, args: []const Value) CallError!Results {
-    self.trap_info = .{};
+    self.trap_info = .zero;
     self.exit_code = null;
 
     const validated = &self.module.validated;
@@ -750,6 +767,9 @@ pub fn callFunc(self: *Instance, func_index: u32, args: []const Value) CallError
         return error.OperandStackExhausted;
     }
 
+    enterExecution();
+    defer leaveExecution();
+    self.releaseResults();
     for (args, 0..) |arg, i| {
         self.values[i] = self.valueToSlot(arg) catch return error.ArgumentTypeMismatch;
     }
@@ -989,12 +1009,24 @@ fn decodeArgs(
     return decoded;
 }
 
-fn collectResults(self: *const Instance, result_types: []const Valtype) Results {
-    var results: Results = .{ .len = @intCast(result_types.len) };
+fn collectResults(self: *Instance, result_types: []const Valtype) Results {
+    var results: Results = .{ .len = @intCast(result_types.len), .buf = undefined };
     for (result_types, 0..) |valtype, i| {
+        if (valtype == .funcref) {
+            self.result_handles[i] = self.values[i];
+            Funcref.retain(self.values[i], true);
+        }
         results.buf[i] = self.slotToValue(valtype, self.values[i]);
     }
+    self.result_count = @intCast(result_types.len);
     return results;
+}
+
+fn releaseResults(self: *Instance) void {
+    const handles = self.result_handles[0..self.result_count];
+    for (handles) |handle| Funcref.release(handle, true);
+    @memset(handles, 0);
+    self.result_count = 0;
 }
 
 fn abort(self: *Instance) void {
@@ -1139,6 +1171,7 @@ fn initDefinedMemory(
         self.gpa.destroy(owned);
         return err;
     };
+    owned.declared_max = declared.max;
     owned.owner = @ptrCast(self.core);
     self.memory_ptr = owned;
 }
@@ -1165,6 +1198,7 @@ fn initDefinedTables(
             self.gpa.destroy(table);
             return err;
         };
+        table.declared_max = table_type.limits.max;
         table.owner = @ptrCast(self.core);
         self.tables[start + i] = table;
         built += 1;
@@ -1317,7 +1351,8 @@ fn findBinding(
 fn tableSatisfies(declared: TableType, table: *const Table) bool {
     if (table.size() < declared.limits.min) return false;
     if (declared.limits.max) |max| {
-        if (table.max_elements > max) return false;
+        const actual_max = table.declared_max orelse return false;
+        if (actual_max > max) return false;
     }
     return true;
 }
@@ -1325,7 +1360,8 @@ fn tableSatisfies(declared: TableType, table: *const Table) bool {
 fn memorySatisfies(declared: MemoryType, provided: *const Memory) bool {
     if (provided.sizePages() < declared.limits.min) return false;
     if (declared.limits.max) |max| {
-        if (provided.max_pages > max) return false;
+        const actual_max = provided.declared_max orelse return false;
+        if (actual_max > max) return false;
     }
     return true;
 }
@@ -1481,22 +1517,36 @@ fn toValue(arg: anytype) Value {
 /// Test-only helper: builds a `Module` literal around hand-written raw and
 /// validated views so instance and interpreter tests need no wasm bytes.
 pub const TestHarness = struct {
-    raw: RawModule = emptyRaw(),
-    funcs: []const ValidatedFn = &.{},
-    globals: []const Validated.ValidatedGlobal = &.{},
-    elem_offsets: []const ?[]const ConstOp = &.{},
-    data_offsets: []const ?[]const ConstOp = &.{},
-    elem_inits: []const []const ElemExpr = &.{},
-    func_types: []const FuncType = &.{},
-    global_types: []const GlobalType = &.{},
-    table_types: []const TableType = &.{},
-    memory_types: []const MemoryType = &.{},
-    elem_types: []const Valtype = &.{},
+    raw: RawModule,
+    funcs: []const ValidatedFn,
+    globals: []const Validated.ValidatedGlobal,
+    elem_offsets: []const ?[]const ConstOp,
+    data_offsets: []const ?[]const ConstOp,
+    elem_inits: []const []const ElemExpr,
+    func_types: []const FuncType,
+    global_types: []const GlobalType,
+    table_types: []const TableType,
+    memory_types: []const MemoryType,
+    elem_types: []const Valtype,
+
+    pub const empty: TestHarness = .{
+        .raw = emptyRaw(),
+        .funcs = &.{},
+        .globals = &.{},
+        .elem_offsets = &.{},
+        .data_offsets = &.{},
+        .elem_inits = &.{},
+        .func_types = &.{},
+        .global_types = &.{},
+        .table_types = &.{},
+        .memory_types = &.{},
+        .elem_types = &.{},
+    };
 
     pub fn module(self: TestHarness) Module {
         const raw = self.raw;
         return .{
-            .arena = .init(testing.allocator),
+            .shared = null,
             .bytes = raw.bytes,
             .raw = raw,
             .validated = .{
@@ -1536,7 +1586,7 @@ fn emptyRaw() RawModule {
         .data = &.{},
         .data_count = null,
         .import_func_count = 0,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
 }
 
@@ -1570,32 +1620,32 @@ const end_instr: Instr.Instr = .{ .op = .end, .offset = 0, .imm = .none };
 
 test "spawn runs a minimal exported function and returns results" {
     const code = [_]Instr.Instr{ const_i32, end_instr };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{i32_type},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{.{
-                .name = "answer",
-                .kind = .func,
-                .index = 0,
-                .offset = 0,
-            }},
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .{},
-        },
-        .funcs = &.{testFn(&code, 0, 1)},
-        .func_types = &.{i32_type},
-    }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{i32_type},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{.{
+            .name = "answer",
+            .kind = .func,
+            .index = 0,
+            .offset = 0,
+        }},
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &.{testFn(&code, 0, 1)};
+    harness.func_types = &.{i32_type};
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1619,30 +1669,30 @@ test "call errors: unknown export, not a function, arity and types" {
         withImm(.local_get, .{ .idx = 0 }),
         end_instr,
     };
-    var module = (TestHarness{
-        .raw = .{
-            .bytes = &.{},
-            .types = &.{identity_i32},
-            .imports = &.{},
-            .func_type_indices = &.{0},
-            .tables = &.{},
-            .memories = &.{},
-            .globals = &.{},
-            .exports = &.{
-                .{ .name = "id", .kind = .func, .index = 0, .offset = 0 },
-                .{ .name = "mem", .kind = .memory, .index = 0, .offset = 0 },
-            },
-            .start = null,
-            .elements = &.{},
-            .codes = &.{},
-            .data = &.{},
-            .data_count = null,
-            .import_func_count = 0,
-            .section_offsets = .{},
+    var harness: TestHarness = .empty;
+    harness.raw = .{
+        .bytes = &.{},
+        .types = &.{identity_i32},
+        .imports = &.{},
+        .func_type_indices = &.{0},
+        .tables = &.{},
+        .memories = &.{},
+        .globals = &.{},
+        .exports = &.{
+            .{ .name = "id", .kind = .func, .index = 0, .offset = 0 },
+            .{ .name = "mem", .kind = .memory, .index = 0, .offset = 0 },
         },
-        .funcs = &.{testFn(&code, 1, 1)},
-        .func_types = &.{identity_i32},
-    }).module();
+        .start = null,
+        .elements = &.{},
+        .codes = &.{},
+        .data = &.{},
+        .data_count = null,
+        .import_func_count = 0,
+        .section_offsets = .empty,
+    };
+    harness.funcs = &.{testFn(&code, 1, 1)};
+    harness.func_types = &.{identity_i32};
+    var module = harness.module();
     var inst: Instance = try .spawn(testing.allocator, &module, .{});
     defer inst.deinit();
 
@@ -1688,17 +1738,15 @@ test "link errors: missing, duplicate, invalid, kind and type mismatch" {
         .data = &.{},
         .data_count = null,
         .import_func_count = 1,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
     const func_types = [_]FuncType{ void_type, void_type };
-    var harness: TestHarness = .{
-        .raw = raw,
-        .funcs = &.{},
-        .func_types = &func_types,
-    };
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
     var module = harness.module();
 
-    var diag: Diagnostics = .{};
+    var diag: Diagnostics = .empty;
     try testing.expectError(
         error.UnknownImport,
         Instance.spawn(gpa, &module, .{ .diagnostics = &diag }),
@@ -1776,10 +1824,13 @@ test "link errors: import type mismatch when the host signature exceeds max_resu
         .data = &.{},
         .data_count = null,
         .import_func_count = 1,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
     const func_types = [_]FuncType{wide_type};
-    var module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
+    var module = harness.module();
     const bindings = [_]Import{.{ .module = "env", .name = "wide", .func = &noopHost }};
     try testing.expectError(
         error.ImportTypeMismatch,
@@ -1810,10 +1861,13 @@ test "host import binding and export accessors" {
         .data = &.{},
         .data_count = null,
         .import_func_count = 1,
-        .section_offsets = .{},
+        .section_offsets = .empty,
     };
     const func_types = [_]FuncType{void_type};
-    var module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
+    var module = harness.module();
 
     const bindings = [_]Import{.{ .module = "env", .name = "log", .func = &noopHost }};
     var inst: Instance = try .spawn(gpa, &module, .{ .imports = &bindings });
@@ -2260,7 +2314,7 @@ test "failed spawn retains instance on imported table and frees on table deinit"
     );
 
     // The table still holds the failed instance's function and it runs with
-    // that instance's module copy after the original module is gone.
+    // that instance's retained compiled backing after the original Module is gone.
     var caller_wire: TestWasm = undefined;
     defer caller_wire.deinit();
     try buildTableCaller(gpa, &caller_wire);
@@ -2438,7 +2492,7 @@ test "imported global retains writer core after instance deinit" {
     var inst: Instance = try .spawn(gpa, &module, .{ .imports = &imports });
     _ = try inst.call("set", .{});
     inst.deinit();
-    // The original module is freed; the Core keeps its own compiled copy.
+    // The original Module is freed; the Core retains the compiled backing.
     module.deinit();
 
     try testing.expectEqual(@as(?FuncRef, 0), global.getValue().funcref);
@@ -2881,4 +2935,506 @@ test "host must write every result slot" {
     try testing.expectEqual(@as(usize, 2), results.slice().len);
     try testing.expectEqual(@as(i32, 1), results.get(0).i32);
     try testing.expectEqual(@as(i32, 2), results.get(1).i32);
+}
+
+fn armAllocationFailure(view: *Call) Trap!void {
+    const failing = view.context(testing.FailingAllocator);
+    failing.fail_index = failing.alloc_index;
+}
+
+/// The start function arms allocation failure, stores `f` in an imported
+/// global, then traps. Failed-spawn cleanup therefore runs with the next
+/// allocation disabled after a handle escaped.
+fn buildFailedStartArmedGlobalSetter(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x00\x00" });
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(2);
+    imports.name("env");
+    imports.name("arm");
+    imports.byte(0x00);
+    imports.leb(1);
+    imports.name("env");
+    imports.name("g");
+    imports.byte(0x03);
+    imports.byte(0x70);
+    imports.byte(0x01);
+    w.section(2, imports.list.items);
+    w.funcSection(&.{ 0, 1 });
+    w.section(8, &.{2});
+    const elem_sec = [_]u8{ 0x01, 0x03, 0x00, 0x01, 0x01 };
+    w.section(9, &elem_sec);
+    const f_body = [_]u8{ 0, 0x41, 42, 0x0b };
+    const start_body = [_]u8{ 0, 0x10, 0, 0xd2, 1, 0x24, 0, 0x00, 0x0b };
+    w.codeSection(&.{ &f_body, &start_body });
+}
+
+test "retained core teardown is allocation-free after instance deinit" {
+    const gpa = testing.allocator;
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildGlobalSetter(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "g", .global = &global }};
+    var inst: Instance = try .spawn(failing.allocator(), &module, .{ .imports = &imports });
+    _ = try inst.call("set", .{});
+
+    failing.fail_index = failing.alloc_index;
+    const allocations = failing.allocations;
+    inst.deinit();
+    module.deinit();
+    global.mutability = .constant;
+
+    var consumer_wire: TestWasm = undefined;
+    defer consumer_wire.deinit();
+    try buildFuncrefGlobalConsumer(gpa, &consumer_wire);
+    var consumer_module: Module = try .compile(gpa, consumer_wire.list.items, .{});
+    defer consumer_module.deinit();
+    var consumer: Instance = try .spawn(gpa, &consumer_module, .{ .imports = &imports });
+    try testing.expectEqual(@as(i32, 42), (try consumer.call("call", .{})).single().i32);
+    consumer.deinit();
+    global.deinit();
+
+    try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "failed spawn teardown is allocation-free with a retained import" {
+    const gpa = testing.allocator;
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildFailedStartArmedGlobalSetter(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    const imports = [_]Import{
+        .{ .module = "env", .name = "arm", .func = &armAllocationFailure, .context = &failing },
+        .{ .module = "env", .name = "g", .global = &global },
+    };
+    try testing.expectError(
+        error.Unreachable,
+        Instance.spawn(failing.allocator(), &module, .{ .imports = &imports }),
+    );
+    const allocations = failing.allocations;
+    module.deinit();
+    global.mutability = .constant;
+
+    const consumer_imports = [_]Import{.{ .module = "env", .name = "g", .global = &global }};
+    var consumer_wire: TestWasm = undefined;
+    defer consumer_wire.deinit();
+    try buildFuncrefGlobalConsumer(gpa, &consumer_wire);
+    var consumer_module: Module = try .compile(gpa, consumer_wire.list.items, .{});
+    defer consumer_module.deinit();
+    var consumer: Instance = try .spawn(gpa, &consumer_module, .{ .imports = &consumer_imports });
+    try testing.expectEqual(@as(i32, 42), (try consumer.call("call", .{})).single().i32);
+    consumer.deinit();
+    global.deinit();
+
+    try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "unreachable core cycles collect without teardown allocations" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildTableProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{});
+
+    var writer_wire: TestWasm = undefined;
+    defer writer_wire.deinit();
+    try buildSharedTableWriter(gpa, &writer_wire);
+    var module_b: Module = try .compile(gpa, writer_wire.list.items, .{});
+    const imports = [_]Import{.{
+        .module = "env",
+        .name = "tab",
+        .table = a.exportTable("tab").?,
+    }};
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{ .imports = &imports });
+
+    failing.fail_index = failing.alloc_index;
+    const allocations = failing.allocations;
+    module_a.deinit();
+    module_b.deinit();
+    a.deinit();
+    b.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+/// Provider whose function clears the imported table entry before returning.
+fn buildClearingProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{0});
+    w.exportSection(&.{.{ .name = "f", .kind = 0, .index = 0 }});
+    const body = [_]u8{ 0, 0x41, 0, 0xd0, 0x70, 0x26, 0, 0x41, 33, 0x0b };
+    w.codeSection(&.{&body});
+}
+
+/// Defined-table caller, plus an export that returns a table funcref after
+/// clearing its counted table reference.
+fn buildDefinedTableCaller(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{ "\x60\x00\x01\x7f", "\x60\x00\x01\x70" });
+    w.funcSection(&.{ 0, 1 });
+    const table_sec = [_]u8{ 0x01, 0x70, 0x00, 0x01 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{
+        .{ .name = "call", .kind = 0, .index = 0 },
+        .{ .name = "clear", .kind = 0, .index = 1 },
+        .{ .name = "tab", .kind = 1, .index = 0 },
+    });
+    const call_body = [_]u8{ 0, 0x41, 0, 0x11, 0, 0, 0x0b };
+    const clear_body = [_]u8{
+        0x01, 0x01, 0x70,
+        0x41, 0,    0x25,
+        0,    0x21, 0,
+        0x41, 0,    0xd0,
+        0x70, 0x26, 0,
+        0x20, 0,    0x0b,
+    };
+    w.codeSection(&.{ &call_body, &clear_body });
+}
+
+test "clearing a table cannot free the executing provider core" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    try table.set(0, a.funcRefHandle(0).?);
+    a.deinit();
+    module_a.deinit();
+
+    failing.fail_index = failing.alloc_index;
+    const allocations = failing.allocations;
+    try testing.expectEqual(@as(i32, 33), (try b.call("call", .{})).single().i32);
+    b.deinit();
+    module_b.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(allocations, failing.allocations);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+fn checkUnrelatedCall(gpa: Allocator) !void {
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildI32Provider(testing.allocator, &wire);
+    var module: Module = try .compile(testing.allocator, wire.list.items, .{});
+    defer module.deinit();
+    var inst: Instance = try .spawn(gpa, &module, .{});
+    defer inst.deinit();
+    try testing.expectEqual(@as(i32, 33), (try inst.call("f", .{})).single().i32);
+}
+
+fn expectHandleCallable(gpa: Allocator, handle: u64) !void {
+    var table: Table = try .init(gpa, 1, 1);
+    defer table.deinit();
+    try table.set(0, handle);
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildTableCaller(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = &table }};
+    var inst: Instance = try .spawn(gpa, &module, .{ .imports = &imports });
+    defer inst.deinit();
+    try testing.expectEqual(@as(i32, 33), (try inst.call("call", .{0})).single().i32);
+}
+
+test "returned funcref roots its core until final teardown" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    const handle = a.funcRefHandle(0).?;
+    try table.set(0, handle);
+    a.deinit();
+    module_a.deinit();
+
+    const result = try b.call("clear", .{});
+    try testing.expectEqual(@as(?FuncRef, 0), result.single().funcref);
+    try checkUnrelatedCall(failing.allocator());
+    try expectHandleCallable(gpa, handle);
+    b.deinit();
+    module_b.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "next call trap releases the previous instance results safely" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    try table.set(0, a.funcRefHandle(0).?);
+    a.deinit();
+    module_a.deinit();
+
+    _ = try b.call("clear", .{});
+    try testing.expectError(error.UninitializedElement, b.call("call", .{}));
+    b.deinit();
+    module_b.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+test "storing a returned funcref in a host global retains its owner" {
+    const gpa = testing.allocator;
+    var failing: testing.FailingAllocator = .init(gpa, .{});
+    var root: Global = .init(.funcref, .mutable, .{ .funcref = null });
+    var caller_wire: TestWasm = undefined;
+    defer caller_wire.deinit();
+    try buildDefinedTableCaller(gpa, &caller_wire);
+    var module_b: Module = try .compile(gpa, caller_wire.list.items, .{});
+    var b: Instance = try .spawn(failing.allocator(), &module_b, .{});
+    const table = b.exportTable("tab").?;
+    root.setSlot(b.funcRefHandle(0).?);
+
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildClearingProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = table }};
+    var a: Instance = try .spawn(failing.allocator(), &module_a, .{ .imports = &imports });
+    const handle = a.funcRefHandle(0).?;
+    try table.set(0, handle);
+    a.deinit();
+    module_a.deinit();
+
+    _ = try b.call("clear", .{});
+    root.setSlot(handle);
+    b.deinit();
+    module_b.deinit();
+    try testing.expectEqual(handle, root.getSlot());
+    root.deinit();
+
+    try testing.expectEqual(@as(?*Core, null), live_cores);
+    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+fn buildBoundedMemoryProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    const memory_sec = [_]u8{ 0x01, 0x01, 0x01, 0x04 };
+    w.section(5, &memory_sec);
+    w.exportSection(&.{.{ .name = "mem", .kind = 2, .index = 0 }});
+}
+
+fn buildBoundedTableProvider(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    const table_sec = [_]u8{ 0x01, 0x70, 0x01, 0x01, 0x04 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{.{ .name = "tab", .kind = 1, .index = 0 }});
+}
+
+fn buildMemoryMaxConsumer(gpa: Allocator, w: *TestWasm, max: u32) !void {
+    w.* = .init(gpa);
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("mem");
+    imports.byte(0x02);
+    imports.byte(0x01);
+    imports.leb(1);
+    imports.leb(max);
+    w.section(2, imports.list.items);
+}
+
+fn buildTableMaxConsumer(gpa: Allocator, w: *TestWasm, max: u32) !void {
+    w.* = .init(gpa);
+    var imports: TestWasm = .{ .gpa = gpa };
+    defer imports.deinit();
+    imports.leb(1);
+    imports.name("env");
+    imports.name("tab");
+    imports.byte(0x01);
+    imports.byte(0x70);
+    imports.byte(0x01);
+    imports.leb(1);
+    imports.leb(max);
+    w.section(2, imports.list.items);
+}
+
+test "memory import matching uses declared maximum instead of operational cap" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildBoundedMemoryProvider(gpa, &provider_wire);
+    var provider_module: Module = try .compile(gpa, provider_wire.list.items, .{});
+    defer provider_module.deinit();
+    var provider: Instance = try .spawn(gpa, &provider_module, .{
+        .limits = .{ .max_pages = 1 },
+    });
+    defer provider.deinit();
+    const provided = provider.exportMemory("mem").?;
+    try testing.expectEqual(@as(u32, 1), provided.max_pages);
+    try testing.expectEqual(@as(?u32, 4), provided.declared_max);
+    const imports = [_]Import{.{ .module = "env", .name = "mem", .memory = provided }};
+
+    var reject_wire: TestWasm = undefined;
+    defer reject_wire.deinit();
+    try buildMemoryMaxConsumer(gpa, &reject_wire, 2);
+    var reject_module: Module = try .compile(gpa, reject_wire.list.items, .{});
+    defer reject_module.deinit();
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &reject_module, .{ .imports = &imports }),
+    );
+
+    var accept_wire: TestWasm = undefined;
+    defer accept_wire.deinit();
+    try buildMemoryMaxConsumer(gpa, &accept_wire, 4);
+    var accept_module: Module = try .compile(gpa, accept_wire.list.items, .{});
+    defer accept_module.deinit();
+    var accepted: Instance = try .spawn(gpa, &accept_module, .{ .imports = &imports });
+    accepted.deinit();
+}
+
+test "table import matching uses declared maximum instead of operational cap" {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildBoundedTableProvider(gpa, &provider_wire);
+    var provider_module: Module = try .compile(gpa, provider_wire.list.items, .{});
+    defer provider_module.deinit();
+    var provider: Instance = try .spawn(gpa, &provider_module, .{
+        .limits = .{ .max_table_elements = 1 },
+    });
+    defer provider.deinit();
+    const provided = provider.exportTable("tab").?;
+    try testing.expectEqual(@as(u32, 1), provided.max_elements);
+    try testing.expectEqual(@as(?u32, 4), provided.declared_max);
+    const imports = [_]Import{.{ .module = "env", .name = "tab", .table = provided }};
+
+    var reject_wire: TestWasm = undefined;
+    defer reject_wire.deinit();
+    try buildTableMaxConsumer(gpa, &reject_wire, 2);
+    var reject_module: Module = try .compile(gpa, reject_wire.list.items, .{});
+    defer reject_module.deinit();
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &reject_module, .{ .imports = &imports }),
+    );
+
+    var accept_wire: TestWasm = undefined;
+    defer accept_wire.deinit();
+    try buildTableMaxConsumer(gpa, &accept_wire, 4);
+    var accept_module: Module = try .compile(gpa, accept_wire.list.items, .{});
+    defer accept_module.deinit();
+    var accepted: Instance = try .spawn(gpa, &accept_module, .{ .imports = &imports });
+    accepted.deinit();
+}
+
+const IndependentSpawn = struct {
+    gpa: Allocator,
+    module: *const Module,
+    ready: *atomic.Value(u32),
+    start: *atomic.Value(bool),
+    failure: ?anyerror = null,
+
+    fn run(self: *IndependentSpawn) void {
+        _ = self.ready.fetchAdd(1, .release);
+        while (!self.start.load(.acquire)) atomic.spinLoopHint();
+        self.runSpawn() catch |err| {
+            self.failure = err;
+        };
+    }
+
+    fn runSpawn(self: *IndependentSpawn) !void {
+        var inst: Instance = try .spawn(self.gpa, self.module, .{});
+        const result = inst.call("f", .{}) catch |err| {
+            inst.deinit();
+            return err;
+        };
+        if (result.single().i32 != 33) {
+            inst.deinit();
+            return error.UnexpectedResult;
+        }
+        inst.deinit();
+        if (live_cores != null) return error.CollectorStateLeaked;
+    }
+};
+
+fn checkIndependentThreadSpawns(gpa: Allocator) !void {
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildI32Provider(testing.allocator, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+
+    var ready: atomic.Value(u32) = .init(0);
+    var start: atomic.Value(bool) = .init(false);
+    var first_context: IndependentSpawn = .{
+        .gpa = gpa,
+        .module = &module,
+        .ready = &ready,
+        .start = &start,
+    };
+    var second_context = first_context;
+    const first: Thread = try .spawn(.{}, IndependentSpawn.run, .{&first_context});
+    const second = Thread.spawn(.{}, IndependentSpawn.run, .{&second_context}) catch |err| {
+        start.store(true, .release);
+        first.join();
+        return err;
+    };
+    while (ready.load(.acquire) != 2) atomic.spinLoopHint();
+    start.store(true, .release);
+    first.join();
+    second.join();
+    if (first_context.failure) |err| return err;
+    if (second_context.failure) |err| return err;
+}
+
+test "independent threads spawn from one immutable module" {
+    var safe: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
+    checkIndependentThreadSpawns(safe.allocator()) catch |err| {
+        _ = safe.deinit();
+        return err;
+    };
+    try testing.expectEqual(@as(usize, 0), safe.deinit());
 }

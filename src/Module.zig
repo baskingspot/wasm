@@ -1,10 +1,14 @@
-//! Compiled module: owns a copy of the module bytes and the decoded,
-//! validated, and name-section views built over them.
+//! Compiled module: shares immutable module bytes and the decoded, validated,
+//! and name-section views built over them with runtime instances.
 //!
 //! All slices in `raw`, `validated`, and `func_names` borrow `bytes`, which
-//! lives in `arena`; the caller may free its input buffer after `compile`.
+//! lives in shared backing; the caller may free its input buffer after
+//! `compile`, and may deinit the Module after spawn.
 
 const std = @import("std");
+const atomic = std.atomic;
+const assert = std.debug.assert;
+const Arena = std.heap.ArenaAllocator;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
@@ -24,7 +28,38 @@ pub const Module = @This();
 
 pub const CompileError = Decoder.DecodeError || Validator.ValidateError || error{OutOfMemory};
 
-arena: std.heap.ArenaAllocator,
+const Shared = struct {
+    gpa: Allocator,
+    arena: Arena,
+    refs: atomic.Value(u32),
+
+    fn create(gpa: Allocator) error{OutOfMemory}!*Shared {
+        const shared = try gpa.create(Shared);
+        shared.* = .{
+            .gpa = gpa,
+            .arena = .init(gpa),
+            .refs = .init(1),
+        };
+        return shared;
+    }
+
+    fn retain(self: *Shared) void {
+        const previous = self.refs.fetchAdd(1, .monotonic);
+        assert(previous > 0);
+    }
+
+    fn release(self: *Shared) void {
+        const previous = self.refs.fetchSub(1, .release);
+        assert(previous > 0);
+        if (previous != 1) return;
+        _ = self.refs.load(.acquire);
+        const gpa = self.gpa;
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
+};
+
+shared: ?*Shared,
 bytes: []const u8,
 raw: RawModule,
 validated: ValidatedModule,
@@ -40,9 +75,9 @@ pub fn compile(
 ) CompileError!Module {
     if (bytes.len > std.math.maxInt(u32)) return error.SectionTooLarge;
 
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    errdefer arena.deinit();
-    const arena_alloc = arena.allocator();
+    const shared = try Shared.create(gpa);
+    errdefer shared.release();
+    const arena_alloc = shared.arena.allocator();
     const owned = try arena_alloc.dupe(u8, bytes);
 
     var raw = try Decoder.decode(arena_alloc, owned, options.diagnostics);
@@ -57,7 +92,7 @@ pub fn compile(
     const func_names = try Name.parse(arena_alloc, owned, func_count);
 
     return .{
-        .arena = arena,
+        .shared = shared,
         .bytes = owned,
         .raw = raw,
         .validated = validated,
@@ -66,8 +101,15 @@ pub fn compile(
 }
 
 pub fn deinit(self: *Module) void {
-    self.arena.deinit();
+    if (self.shared) |shared| shared.release();
     self.* = undefined;
+}
+
+/// Retains the immutable compiled backing for a runtime Core. Synthetic test
+/// modules have no backing and borrow their test fixtures instead.
+pub fn retain(self: *const Module) Module {
+    if (self.shared) |shared| shared.retain();
+    return self.*;
 }
 
 pub fn functionName(self: *const Module, func_index: u32) ?[]const u8 {
@@ -193,7 +235,7 @@ test "imports reports module, name, and descriptor" {
 
 test "compile reports decode errors and diagnostics without leaking" {
     const gpa = testing.allocator;
-    var diag: values.Diagnostics = .{};
+    var diag: values.Diagnostics = .empty;
     const bad = "\x00asx\x01\x00\x00\x00";
     try testing.expectError(
         error.BadMagic,
@@ -217,7 +259,7 @@ test "compile reports validation errors without leaking" {
     try appendLebU32(gpa, &exports, 0);
     try appendSection(gpa, &wire, 7, exports.items);
 
-    var diag: values.Diagnostics = .{};
+    var diag: values.Diagnostics = .empty;
     try testing.expectError(
         error.UnknownFunc,
         Module.compile(gpa, wire.items, .{ .diagnostics = &diag }),

@@ -372,7 +372,7 @@ test "fd allocation reuses closed slots and renumber moves entries" {
     try testing.expect(caps.fdAt(3) == null);
     try testing.expect(!caps.closeFd(3));
 
-    const reused = try caps.allocFd(Fd.preopen(9, .{ .write = true }));
+    const reused = try caps.allocFd(Fd.preopen(9, .{ .read = false, .write = true }));
     try testing.expectEqual(@as(u32, 3), reused);
     try testing.expectEqual(@as(u32, 9), caps.fdAt(3).?.kind.preopen);
 
@@ -414,7 +414,7 @@ test "renumberFd rejects out-of-range and overflow targets" {
     try testing.expect(caps.fdAt(highest) != null);
 
     // The closed slot left behind stays reusable without growing the table.
-    const reused = try caps.allocFd(Fd.preopen(5, .{ .write = true }));
+    const reused = try caps.allocFd(Fd.preopen(5, .{ .read = false, .write = true }));
     try testing.expectEqual(@as(u32, 3), reused);
 }
 
