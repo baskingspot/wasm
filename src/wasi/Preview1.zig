@@ -282,8 +282,14 @@ fn fdPread(call: *Call) Trap!void {
     const mem = call.memory() orelse return returnErrno(call, .FAULT);
     const io = self.caps.io orelse return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
-    if (!entry.hasRight(abi.RIGHTS_FD_READ)) return returnErrno(call, .NOTCAPABLE);
-    const file = fileOf(entry) orelse return returnErrno(call, .SPIPE);
+    if (!entry.hasRight(abi.RIGHTS_FD_READ | abi.RIGHTS_FD_SEEK)) {
+        return returnErrno(call, .NOTCAPABLE);
+    }
+    const file = switch (entry.kind) {
+        .file => |f| f,
+        .dir, .preopen => return returnErrno(call, .ISDIR),
+        .stdio => return returnErrno(call, .SPIPE),
+    };
     const total = preadInto(
         mem,
         file,
@@ -304,8 +310,14 @@ fn fdPwrite(call: *Call) Trap!void {
     const mem = call.memory() orelse return returnErrno(call, .FAULT);
     const io = self.caps.io orelse return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
-    if (!entry.hasRight(abi.RIGHTS_FD_WRITE)) return returnErrno(call, .NOTCAPABLE);
-    const file = fileOf(entry) orelse return returnErrno(call, .SPIPE);
+    if (!entry.hasRight(abi.RIGHTS_FD_WRITE | abi.RIGHTS_FD_SEEK)) {
+        return returnErrno(call, .NOTCAPABLE);
+    }
+    const file = switch (entry.kind) {
+        .file => |f| f,
+        .dir, .preopen => return returnErrno(call, .ISDIR),
+        .stdio => return returnErrno(call, .SPIPE),
+    };
     const total = pwriteFrom(
         mem,
         file,
@@ -379,9 +391,11 @@ fn fdSeek(call: *Call) Trap!void {
     const mem = call.memory() orelse return returnErrno(call, .FAULT);
     const io = self.caps.io orelse return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
-    if (!entry.hasRight(abi.RIGHTS_FD_SEEK)) return returnErrno(call, .NOTCAPABLE);
     const offset = argI64(call, 1);
     const whence = argU32(call, 2);
+    const can_seek = entry.hasRight(abi.RIGHTS_FD_SEEK) or
+        (offset == 0 and whence == abi.WHENCE_CUR and entry.hasRight(abi.RIGHTS_FD_TELL));
+    if (!can_seek) return returnErrno(call, .NOTCAPABLE);
     const position = doSeek(entry, io, offset, whence) catch |err| return fail(call, err);
     writeU64(mem, argU32(call, 3), position) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
@@ -402,7 +416,9 @@ fn fdTell(call: *Call) Trap!void {
     const mem = call.memory() orelse return returnErrno(call, .FAULT);
     if (self.caps.io == null) return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
-    if (!entry.hasRight(abi.RIGHTS_FD_TELL)) return returnErrno(call, .NOTCAPABLE);
+    if (!entry.hasRight(abi.RIGHTS_FD_TELL) and !entry.hasRight(abi.RIGHTS_FD_SEEK)) {
+        return returnErrno(call, .NOTCAPABLE);
+    }
     if (fileOf(entry) == null) return returnErrno(call, .SPIPE);
     writeU64(mem, argU32(call, 1), entry.offset) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
@@ -936,12 +952,20 @@ fn fileOf(entry: *Fd) ?Io.File {
     };
 }
 
+/// Validated guest path or symlink target with trailing-slash intent kept so
+/// file operations can reject trailing `/` on non-directories with `NOTDIR`.
+const GuestPath = struct {
+    path: []const u8,
+    trailing_slash: bool,
+};
+
 /// A guest path resolved to an open parent directory plus one leaf name.
 /// Intermediate components are walked without following symlinks so a link
 /// inside a preopen cannot escape the sandbox.
 const Resolved = struct {
     parent: DirHandle,
     leaf: []const u8,
+    trailing_slash: bool,
 
     fn deinit(self: *Resolved, io: Io) void {
         self.parent.deinit(io);
@@ -987,7 +1011,11 @@ fn splitParent(
             if (component.len == 0) return error.BadPathName;
             if (component.len > leaf_storage.len) return error.NameTooLong;
             @memcpy(leaf_storage[0..component.len], component);
-            return .{ .parent = handle, .leaf = leaf_storage[0..component.len] };
+            return .{
+                .parent = handle,
+                .leaf = leaf_storage[0..component.len],
+                .trailing_slash = false,
+            };
         }
         if (component.len != 0 and !std.mem.eql(u8, component, ".")) {
             const child = try openChildDir(io, handle.dir, component);
@@ -1015,23 +1043,25 @@ fn openChildDir(io: Io, dir: Io.Dir, component: []const u8) !Io.Dir {
     };
 }
 
-/// Resolves `path` under `fd` to its parent directory and leaf name. When
+/// Resolves `guest` under `fd` to its parent directory and leaf name. When
 /// `follow` is set, a leaf symlink is expanded manually and its target must
 /// stay inside the preopen (no absolute targets, no `..` components).
 fn resolvePath(
     self: *Preview1,
     io: Io,
     fd: u32,
-    path: []const u8,
+    guest: GuestPath,
     follow: bool,
     leaf_storage: *[Io.Dir.max_name_bytes]u8,
 ) !Resolved {
     var base = try openDirFd(self, io, fd);
-    var current: []const u8 = path;
+    var current: []const u8 = guest.path;
+    var trailing = guest.trailing_slash;
     var target_buffer: [Io.Dir.max_path_bytes]u8 = undefined;
     var depth: u32 = 0;
     while (true) {
         var resolved = try splitParent(io, base, current, leaf_storage);
+        resolved.trailing_slash = trailing;
         if (!follow or std.mem.eql(u8, resolved.leaf, ".")) return resolved;
         const stat = resolved.parent.dir.statFile(io, resolved.leaf, .{
             .follow_symlinks = false,
@@ -1058,15 +1088,18 @@ fn resolvePath(
         };
         // The link target is relative to the directory holding the link.
         base = resolved.parent;
-        current = target;
+        current = target.path;
+        trailing = trailing or target.trailing_slash;
     }
 }
 
 /// Validates a guest-supplied or symlink-target path: non-empty, relative, no
-/// `..` components, no embedded NUL, and no trailing slashes.
-fn validatePathBytes(raw: []const u8) ![]const u8 {
+/// `..` components, no embedded NUL. Trailing slashes are trimmed while
+/// recording `trailing_slash` so callers enforce directory semantics.
+fn validatePathBytes(raw: []const u8) !GuestPath {
     if (raw.len == 0) return error.FileNotFound;
     if (raw[0] == '/' or raw[0] == '\\') return error.NotCapable;
+    const trailing_slash = raw[raw.len - 1] == '/';
     var end = raw.len;
     while (end > 0 and raw[end - 1] == '/') end -= 1;
     if (end == 0) return error.FileNotFound;
@@ -1076,14 +1109,14 @@ fn validatePathBytes(raw: []const u8) ![]const u8 {
         if (std.mem.eql(u8, part, "..")) return error.NotCapable;
         if (std.mem.findScalar(u8, part, 0) != null) return error.BadPathName;
     }
-    return trimmed;
+    return .{ .path = trimmed, .trailing_slash = trailing_slash };
 }
 
-fn resolveGuest(mem: *Memory, ptr: u32, len: u32) ![]const u8 {
+fn resolveGuest(mem: *Memory, ptr: u32, len: u32) !GuestPath {
     return validatePathBytes(try mem.read(ptr, len));
 }
 
-fn validateLinkTarget(target: []const u8) ![]const u8 {
+fn validateLinkTarget(target: []const u8) !GuestPath {
     if (target.len == 0) return error.Inval;
     return validatePathBytes(target);
 }
@@ -1257,22 +1290,26 @@ fn doReaddir(
     var used: usize = 0;
     var index: u64 = 0;
     var iter = handle.dir.iterate();
-    while (try iter.next(io)) |item| : (index += 1) {
+    while (used < dest.len) {
+        const item = (try iter.next(io)) orelse break;
+        defer index += 1;
         if (index < cookie) continue;
-        if (used + 24 > dest.len) break;
         const name = item.name;
-        const entry_bytes = dest[used..][0..24];
-        abi.encodeDirent(entry_bytes, .{
+        var header: [24]u8 = undefined;
+        abi.encodeDirent(&header, .{
             .next = index + 1,
             .ino = @intCast(item.inode),
             .namlen = std.math.cast(u32, name.len) orelse return error.Overflow,
             .filetype = filetypeOfKind(item.kind),
         });
-        used += 24;
-        const room = @min(name.len, dest.len - used);
-        @memcpy(dest[used..][0..room], name[0..room]);
-        used += room;
-        if (room < name.len) break;
+        const header_room = @min(header.len, dest.len - used);
+        @memcpy(dest[used..][0..header_room], header[0..header_room]);
+        used += header_room;
+        if (header_room < header.len) break;
+        const name_room = @min(name.len, dest.len - used);
+        @memcpy(dest[used..][0..name_room], name[0..name_room]);
+        used += name_room;
+        if (name_room < name.len) break;
     }
     return std.math.cast(u32, used) orelse return error.Overflow;
 }
@@ -1363,14 +1400,39 @@ fn setPreopenTimes(self: *Preview1, io: Io, fd: u32, times: TimesOptions) !void 
     });
 }
 
+fn checkOpenRights(dir_entry: *const Fd, request: OpenRequest) !void {
+    if (request.oflags & abi.OFLAGS_CREAT != 0 and
+        !dir_entry.hasRight(abi.RIGHTS_PATH_CREATE_FILE))
+    {
+        return error.NotCapable;
+    }
+    if (request.oflags & abi.OFLAGS_TRUNC != 0 and
+        !dir_entry.hasRight(abi.RIGHTS_PATH_FILESTAT_SET_SIZE))
+    {
+        return error.NotCapable;
+    }
+    if (request.fdflags & abi.FDFLAGS_DSYNC != 0 and
+        !dir_entry.hasRight(abi.RIGHTS_FD_DATASYNC) and
+        !dir_entry.hasRight(abi.RIGHTS_FD_SYNC))
+    {
+        return error.NotCapable;
+    }
+    if (request.fdflags & (abi.FDFLAGS_SYNC | abi.FDFLAGS_RSYNC) != 0 and
+        !dir_entry.hasRight(abi.RIGHTS_FD_SYNC))
+    {
+        return error.NotCapable;
+    }
+}
+
 fn openEntry(
     self: *Preview1,
     io: Io,
     dir_fd: u32,
     dir_entry: *Fd,
-    path: []const u8,
+    path: GuestPath,
     request: OpenRequest,
 ) !Fd {
+    try checkOpenRights(dir_entry, request);
     const wants_read = request.base & abi.RIGHTS_FD_READ != 0;
     const wants_write = request.base & abi.RIGHTS_FD_WRITE != 0 or
         request.oflags & (abi.OFLAGS_CREAT | abi.OFLAGS_TRUNC) != 0;
@@ -1380,15 +1442,29 @@ fn openEntry(
     const inheriting = request.inheriting & dir_entry.inheriting;
     const flags = request.fdflags & (abi.FDFLAGS_APPEND | abi.FDFLAGS_DSYNC |
         abi.FDFLAGS_NONBLOCK | abi.FDFLAGS_RSYNC | abi.FDFLAGS_SYNC);
+    const effective_follow = request.follow or path.trailing_slash;
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
-    var resolved = try resolvePath(self, io, dir_fd, path, request.follow, &leaf_storage);
+    var resolved = try resolvePath(self, io, dir_fd, path, effective_follow, &leaf_storage);
     defer resolved.deinit(io);
     const parent = resolved.parent.dir;
     const leaf = resolved.leaf;
-    if (request.oflags & abi.OFLAGS_DIRECTORY != 0) {
+    const wants_dir = request.oflags & abi.OFLAGS_DIRECTORY != 0 or resolved.trailing_slash;
+    if (wants_dir) {
+        if (request.oflags & (abi.OFLAGS_CREAT | abi.OFLAGS_EXCL | abi.OFLAGS_TRUNC) != 0) {
+            if (resolved.trailing_slash and request.oflags & abi.OFLAGS_DIRECTORY == 0) {
+                const existing = parent.statFile(io, leaf, .{
+                    .follow_symlinks = false,
+                }) catch |err| switch (err) {
+                    error.FileNotFound => return error.IsDir,
+                    else => return err,
+                };
+                return if (existing.kind == .directory) error.IsDir else error.NotDir;
+            }
+            return error.IsDir;
+        }
         const dir = try parent.openDir(io, leaf, .{
             .iterate = true,
-            .follow_symlinks = request.follow,
+            .follow_symlinks = effective_follow,
         });
         return .{
             .kind = .{ .dir = dir },
@@ -1475,21 +1551,22 @@ fn openFileWithin(
     return file;
 }
 
-fn doMkdir(self: *Preview1, io: Io, fd: u32, path: []const u8) !void {
+fn doMkdir(self: *Preview1, io: Io, fd: u32, path: GuestPath) !void {
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
     defer resolved.deinit(io);
     try resolved.parent.dir.createDir(io, resolved.leaf, .default_dir);
 }
 
-fn doPathStat(self: *Preview1, io: Io, fd: u32, path: []const u8, flags: u32) !abi.Filestat {
-    const follow = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0;
+fn doPathStat(self: *Preview1, io: Io, fd: u32, path: GuestPath, flags: u32) !abi.Filestat {
+    const follow = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0 or path.trailing_slash;
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, path, follow, &leaf_storage);
     defer resolved.deinit(io);
     const stat = try resolved.parent.dir.statFile(io, resolved.leaf, .{
-        .follow_symlinks = follow,
+        .follow_symlinks = false,
     });
+    if (resolved.trailing_slash and stat.kind != .directory) return error.NotDir;
     return filestatFromStat(stat, filetypeOfKind(stat.kind));
 }
 
@@ -1497,16 +1574,22 @@ fn doPathSetTimes(
     self: *Preview1,
     io: Io,
     fd: u32,
-    path: []const u8,
+    path: GuestPath,
     flags: u32,
     times: TimesOptions,
 ) !void {
-    const follow = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0;
+    const follow = flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0 or path.trailing_slash;
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, path, follow, &leaf_storage);
     defer resolved.deinit(io);
+    if (resolved.trailing_slash) {
+        const stat = try resolved.parent.dir.statFile(io, resolved.leaf, .{
+            .follow_symlinks = false,
+        });
+        if (stat.kind != .directory) return error.NotDir;
+    }
     try resolved.parent.dir.setTimestamps(io, resolved.leaf, .{
-        .follow_symlinks = follow,
+        .follow_symlinks = false,
         .access_timestamp = times.access,
         .modify_timestamp = times.modify,
     });
@@ -1516,15 +1599,22 @@ fn doLink(
     self: *Preview1,
     io: Io,
     old_fd: u32,
-    old_path: []const u8,
+    old_path: GuestPath,
     new_fd: u32,
-    new_path: []const u8,
+    new_path: GuestPath,
     old_flags: u32,
 ) !void {
-    const follow = old_flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0;
+    const follow = old_flags & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0 or old_path.trailing_slash;
     var old_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var old_resolved = try resolvePath(self, io, old_fd, old_path, follow, &old_leaf_storage);
     defer old_resolved.deinit(io);
+    if (old_resolved.trailing_slash) {
+        const stat = try old_resolved.parent.dir.statFile(io, old_resolved.leaf, .{
+            .follow_symlinks = false,
+        });
+        return if (stat.kind == .directory) error.PermissionDenied else error.NotDir;
+    }
+    if (new_path.trailing_slash) return error.NotDir;
     var new_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var new_resolved = try resolvePath(self, io, new_fd, new_path, false, &new_leaf_storage);
     defer new_resolved.deinit(io);
@@ -1533,7 +1623,7 @@ fn doLink(
         new_resolved.parent.dir,
         new_resolved.leaf,
         io,
-        .{ .follow_symlinks = follow },
+        .{ .follow_symlinks = false },
     );
 }
 
@@ -1541,30 +1631,42 @@ fn doReadlink(
     self: *Preview1,
     io: Io,
     fd: u32,
-    path: []const u8,
+    path: GuestPath,
     mem: *Memory,
     buf_ptr: u32,
     buf_len: u32,
 ) !u32 {
     const dest = try mutableBytes(mem, buf_ptr, buf_len);
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
-    var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
+    var resolved = try resolvePath(self, io, fd, path, path.trailing_slash, &leaf_storage);
     defer resolved.deinit(io);
+    if (resolved.trailing_slash) {
+        const stat = try resolved.parent.dir.statFile(io, resolved.leaf, .{
+            .follow_symlinks = false,
+        });
+        return if (stat.kind == .directory) error.NotLink else error.NotDir;
+    }
     const n = try resolved.parent.dir.readLink(io, resolved.leaf, dest);
     return std.math.cast(u32, n) orelse return error.Overflow;
 }
 
-fn doDeleteDir(self: *Preview1, io: Io, fd: u32, path: []const u8) !void {
+fn doDeleteDir(self: *Preview1, io: Io, fd: u32, path: GuestPath) !void {
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
     defer resolved.deinit(io);
     try resolved.parent.dir.deleteDir(io, resolved.leaf);
 }
 
-fn doUnlink(self: *Preview1, io: Io, fd: u32, path: []const u8) !void {
+fn doUnlink(self: *Preview1, io: Io, fd: u32, path: GuestPath) !void {
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
     defer resolved.deinit(io);
+    if (resolved.trailing_slash) {
+        const stat = try resolved.parent.dir.statFile(io, resolved.leaf, .{
+            .follow_symlinks = false,
+        });
+        return if (stat.kind == .directory) error.IsDir else error.NotDir;
+    }
     try resolved.parent.dir.deleteFile(io, resolved.leaf);
 }
 
@@ -1572,9 +1674,9 @@ fn doRename(
     self: *Preview1,
     io: Io,
     old_fd: u32,
-    old_path: []const u8,
+    old_path: GuestPath,
     new_fd: u32,
-    new_path: []const u8,
+    new_path: GuestPath,
 ) !void {
     var old_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var old_resolved = try resolvePath(self, io, old_fd, old_path, false, &old_leaf_storage);
@@ -1582,6 +1684,12 @@ fn doRename(
     var new_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var new_resolved = try resolvePath(self, io, new_fd, new_path, false, &new_leaf_storage);
     defer new_resolved.deinit(io);
+    if (old_resolved.trailing_slash or new_resolved.trailing_slash) {
+        const stat = try old_resolved.parent.dir.statFile(io, old_resolved.leaf, .{
+            .follow_symlinks = false,
+        });
+        if (stat.kind != .directory) return error.NotDir;
+    }
     try old_resolved.parent.dir.rename(
         old_resolved.leaf,
         new_resolved.parent.dir,
@@ -1595,8 +1703,9 @@ fn doSymlink(
     io: Io,
     fd: u32,
     target: []const u8,
-    new_path: []const u8,
+    new_path: GuestPath,
 ) !void {
+    if (new_path.trailing_slash) return error.NotDir;
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, new_path, false, &leaf_storage);
     defer resolved.deinit(io);
@@ -2106,7 +2215,9 @@ test "resolveGuest rejects escapes and absolute paths" {
     try memory.write(80, "a/../b");
     try memory.write(112, "a\x00b");
 
-    try testing.expectEqualStrings("a/b.txt", try resolveGuest(&memory, 0, 7));
+    const plain = try resolveGuest(&memory, 0, 7);
+    try testing.expectEqualStrings("a/b.txt", plain.path);
+    try testing.expect(!plain.trailing_slash);
     try testing.expectError(error.NotCapable, resolveGuest(&memory, 16, 11));
     try testing.expectError(error.NotCapable, resolveGuest(&memory, 48, 9));
     try testing.expectError(error.NotCapable, resolveGuest(&memory, 80, 6));
@@ -2114,7 +2225,9 @@ test "resolveGuest rejects escapes and absolute paths" {
     try testing.expectError(error.FileNotFound, resolveGuest(&memory, 0, 0));
 
     try memory.write(128, "a/b/");
-    try testing.expectEqualStrings("a/b", try resolveGuest(&memory, 128, 4));
+    const slashed = try resolveGuest(&memory, 128, 4);
+    try testing.expectEqualStrings("a/b", slashed.path);
+    try testing.expect(slashed.trailing_slash);
 }
 
 test "path_open writes and reads through a preopen" {
@@ -2702,4 +2815,274 @@ test "path_open closes host fds on allocFd quota, OOB result, and splitParent er
         defer after_file.close(io);
         try testing.expectEqual(expected_fd, after_file.handle);
     }
+}
+
+test "fd_readdir fills buffer on partial dirent header and paginates to EOF" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bbbbbbbbbb", .data = "" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c", .data = "" });
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = false });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    // Buffer smaller than one 24-byte dirent must fill to buf_len, not return 0 (EOF).
+    const tiny_args = [_]u64{ 3, 64, 16, 0, 0 };
+    try expectErrno(
+        try invoke(table, "fd_readdir", &tiny_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(@as(u32, 16), abi.readU32(try memory.read(0, 4)));
+
+    // Paginate with a 36-byte buffer so every step hits a partial-header truncation.
+    var cookie: u64 = 0;
+    var seen: u8 = 0;
+    var saw_full = false;
+    var rounds: usize = 0;
+    while (rounds < 10) : (rounds += 1) {
+        const args = [_]u64{ 3, 64, 36, cookie, 0 };
+        try expectErrno(
+            try invoke(table, "fd_readdir", &args, &memory, @ptrCast(&preview)),
+            .SUCCESS,
+        );
+        const used = abi.readU32(try memory.read(0, 4));
+        if (used == 36) saw_full = true;
+        const buf = try memory.read(64, used);
+        var pos: usize = 0;
+        while (pos + 24 <= buf.len) {
+            const dirent = abi.decodeDirent(buf[pos..][0..24]);
+            if (pos + 24 + dirent.namlen > buf.len) break;
+            const name = buf[pos + 24 ..][0..dirent.namlen];
+            if (std.mem.eql(u8, name, "a")) seen |= 1;
+            if (std.mem.eql(u8, name, "bbbbbbbbbb")) seen |= 2;
+            if (std.mem.eql(u8, name, "c")) seen |= 4;
+            cookie = dirent.next;
+            pos += 24 + dirent.namlen;
+        }
+        if (used < 36) break;
+    }
+    try testing.expect(saw_full);
+    try testing.expectEqual(@as(u8, 0b111), seen);
+}
+
+test "fd_pread, fd_pwrite, fd_seek, fd_tell, and path_open enforce preview1 rights" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data.txt", .data = "hello" });
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    try memory.write(0, "data.txt");
+    try memory.write(16, "sub");
+    try memory.write(32, "new.txt");
+
+    // Open with READ | WRITE | TELL but without SEEK.
+    const no_seek_rights = abi.RIGHTS_FD_READ | abi.RIGHTS_FD_WRITE | abi.RIGHTS_FD_TELL;
+    const open_no_seek = [_]u64{ 3, 0, 0, 8, 0, no_seek_rights, 0, 0, 64 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_no_seek, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const fd_no_seek = abi.readU32(try memory.read(64, 4));
+
+    var iov_buf: [8]u8 = undefined;
+    abi.encodeIovec(&iov_buf, .{ .ptr = 128, .len = 4 });
+    try memory.write(80, &iov_buf);
+    const pread_no_seek = [_]u64{ fd_no_seek, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pread", &pread_no_seek, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const pwrite_no_seek = [_]u64{ fd_no_seek, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pwrite", &pwrite_no_seek, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    // Non-zero seek requires FD_SEEK; CUR+0 is permitted by FD_TELL alone.
+    const seek_set = [_]u64{ fd_no_seek, 1, abi.WHENCE_SET, 104 };
+    try expectErrno(
+        try invoke(table, "fd_seek", &seek_set, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const seek_tell = [_]u64{ fd_no_seek, 0, abi.WHENCE_CUR, 104 };
+    try expectErrno(
+        try invoke(table, "fd_seek", &seek_tell, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(@as(u64, 0), abi.readU64(try memory.read(104, 8)));
+
+    // Open with FD_SEEK only: FD_SEEK implies FD_TELL.
+    const open_seek_only = [_]u64{ 3, 0, 0, 8, 0, abi.RIGHTS_FD_SEEK, 0, 0, 68 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_seek_only, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const fd_seek_only = abi.readU32(try memory.read(68, 4));
+    const tell_args = [_]u64{ fd_seek_only, 104 };
+    try expectErrno(
+        try invoke(table, "fd_tell", &tell_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+
+    // fd_pread on stdin lacks FD_SEEK -> NOTCAPABLE; on dir fd -> ISDIR.
+    const pread_stdin = [_]u64{ 0, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pread", &pread_stdin, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const pread_dir = [_]u64{ 3, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pread", &pread_dir, &memory, @ptrCast(&preview)),
+        .ISDIR,
+    );
+    const pwrite_dir = [_]u64{ 3, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pwrite", &pwrite_dir, &memory, @ptrCast(&preview)),
+        .ISDIR,
+    );
+
+    // OFLAGS_DIRECTORY combined with CREAT or TRUNC must fail with ISDIR.
+    const dir_creat = [_]u64{
+        3, 0, 16, 3, abi.OFLAGS_DIRECTORY | abi.OFLAGS_CREAT, abi.RIGHTS_FD_READ, 0, 0, 72,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &dir_creat, &memory, @ptrCast(&preview)),
+        .ISDIR,
+    );
+
+    // Stripping PATH_CREATE_FILE and PATH_FILESTAT_SET_SIZE blocks CREAT and TRUNC.
+    const dir_rights = caps.fdAt(3).?.rights &
+        ~(abi.RIGHTS_PATH_CREATE_FILE | abi.RIGHTS_PATH_FILESTAT_SET_SIZE);
+    const strip_args = [_]u64{ 3, dir_rights, caps.fdAt(3).?.inheriting };
+    try expectErrno(
+        try invoke(table, "fd_fdstat_set_rights", &strip_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const creat_denied = [_]u64{
+        3, 0, 32, 7, abi.OFLAGS_CREAT, abi.RIGHTS_FD_WRITE, 0, 0, 72,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &creat_denied, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const trunc_denied = [_]u64{
+        3, 0, 0, 8, abi.OFLAGS_TRUNC, abi.RIGHTS_FD_WRITE, 0, 0, 72,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &trunc_denied, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+}
+
+test "trailing slashes enforce directory semantics on path operations" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f.txt", .data = "keep" });
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    try memory.write(0, "f.txt/");
+    try memory.write(16, "sub/");
+    try memory.write(32, "g.txt/");
+    try memory.write(48, "f.txt");
+    try memory.write(64, "g.txt");
+    try memory.write(80, "sl/");
+
+    const open_file_slash = [_]u64{ 3, 0, 0, 6, 0, abi.RIGHTS_FD_READ, 0, 0, 128 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_file_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+    const open_creat_slash = [_]u64{
+        3, 0, 0, 6, abi.OFLAGS_CREAT, abi.RIGHTS_FD_WRITE, 0, 0, 128,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &open_creat_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+    const stat_file_slash = [_]u64{ 3, 0, 0, 6, 160 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_file_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+    const unlink_file_slash = [_]u64{ 3, 0, 6 };
+    try expectErrno(
+        try invoke(table, "path_unlink_file", &unlink_file_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+    const rename_src_slash = [_]u64{ 3, 0, 6, 3, 64, 5 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_src_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+    const rename_dst_slash = [_]u64{ 3, 48, 5, 3, 32, 6 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_dst_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+    const symlink_slash = [_]u64{ 48, 5, 3, 80, 3 };
+    try expectErrno(
+        try invoke(table, "path_symlink", &symlink_slash, &memory, @ptrCast(&preview)),
+        .NOTDIR,
+    );
+
+    // Regular file must still be intact.
+    var check_buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("keep", try tmp.dir.readFile(io, "f.txt", &check_buf));
+
+    // Trailing slash on an actual directory works for open/stat and fails ISDIR for unlink.
+    const open_dir_slash = [_]u64{ 3, 0, 16, 4, 0, abi.RIGHTS_FD_READ, 0, 0, 128 };
+    try expectErrno(
+        try invoke(table, "path_open", &open_dir_slash, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const dir_fd = abi.readU32(try memory.read(128, 4));
+    const close_dir = [_]u64{dir_fd};
+    try expectErrno(
+        try invoke(table, "fd_close", &close_dir, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const stat_dir_slash = [_]u64{ 3, 0, 16, 4, 160 };
+    try expectErrno(
+        try invoke(table, "path_filestat_get", &stat_dir_slash, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    try testing.expectEqual(
+        abi.FILETYPE_DIRECTORY,
+        abi.decodeFilestat(try memory.read(160, 64)).filetype,
+    );
+    const unlink_dir_slash = [_]u64{ 3, 16, 4 };
+    try expectErrno(
+        try invoke(table, "path_unlink_file", &unlink_dir_slash, &memory, @ptrCast(&preview)),
+        .ISDIR,
+    );
 }
