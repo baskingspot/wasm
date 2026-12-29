@@ -40,13 +40,15 @@
             ];
 
             # Project-specific tools. wasm-tools assembles the text modules
-            # the WAST runner executes. qemu-user runs the x86_64 Debug fuzz
+            # the WAST runner executes. jq merges the two docgen API roots
+            # into docs/data/api.json. qemu-user runs the x86_64 Debug fuzz
             # smoke (`just fuzz-x86`) on an aarch64 host; it builds only on
             # Linux hosts.
             packages =
               with pkgs;
               [
                 wasm-tools
+                jq
               ]
               ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.qemu-user ];
           };
