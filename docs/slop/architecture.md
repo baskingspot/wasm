@@ -174,7 +174,8 @@ Argument count/type mismatches return `ArgumentCountMismatch`/
 `CompileError = DecodeError || ValidateError || error{ OutOfMemory }`.
 `SpawnError = LinkError || Trap || error{ OutOfMemory }`.
 `CallError = Trap || error{ UnknownExport, ExportNotFunction,
-ArgumentCountMismatch, ArgumentTypeMismatch, TooManyResults, Exit }`.
+ArgumentCountMismatch, ArgumentTypeMismatch, TooManyResults, ReentrantCall,
+Exit }`.
 
 - `DecodeError`: `UnexpectedEnd, BadMagic, BadVersion, ComponentUnsupported,
   BadSectionOrder, DuplicateSection, SectionTooLarge, BadLeb128, BadValtype,
@@ -759,8 +760,8 @@ likewise retain a non-self provider `owner` Core. `Call.init` takes the
 resolved function type, the decoded argument `Value`s, the owner's memory, the
 host context, and the root's `exit_slot` (`&inst.exit_code`). Host funcs run
 synchronously on the interpreter's host stack. A host func may call another
-`Instance` (cross-instance linking); it must not re-enter the same instance
-(documented; no enforcement in v1). `Call.memory()` is the provider's memory
+`Instance` (cross-instance linking). A call to the instance that is running it
+returns `error.ReentrantCall` before any state changes. `Call.memory()` is the provider's memory
 (null when the instance has no memory); WASI handles that by returning
 `errno.FAULT`. `Call.init` seeds the result buffer with type-correct
 zero/null defaults so an unwritten slot never exposes an undefined `Value`

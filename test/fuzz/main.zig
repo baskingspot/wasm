@@ -1673,6 +1673,7 @@ fn recordOutcome(stats: *Stats, outcome: Outcome) !void {
             error.ArgumentCountMismatch,
             error.ArgumentTypeMismatch,
             error.TooManyResults,
+            error.ReentrantCall,
             error.Exit,
             => stats.calls_err += 1,
             else => stats.unexpected += 1,

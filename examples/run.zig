@@ -371,6 +371,7 @@ fn runModule(ctx: *Ctx, opts: *const Options) !u8 {
             error.ArgumentCountMismatch,
             error.ArgumentTypeMismatch,
             error.TooManyResults,
+            error.ReentrantCall,
             => {
                 try ctx.stderr.print("{s}: _start failed: {s}\n", .{
                     ctx.prog, @errorName(err),
@@ -484,6 +485,7 @@ fn callExport(ctx: *Ctx, opts: *const Options) !u8 {
             error.ArgumentCountMismatch,
             error.ArgumentTypeMismatch,
             error.TooManyResults,
+            error.ReentrantCall,
             => {
                 try ctx.stderr.print("{s}: arguments do not match '{s}'\n", .{
                     ctx.prog, export_name,

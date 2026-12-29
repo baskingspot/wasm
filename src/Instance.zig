@@ -75,6 +75,8 @@ pub const CallError = Trap || error{
     ArgumentCountMismatch,
     ArgumentTypeMismatch,
     TooManyResults,
+    /// A host function called the instance that is running it.
+    ReentrantCall,
     Exit,
 };
 
@@ -515,6 +517,8 @@ core: *Core,
 funcrefs: []Funcref.Obj,
 result_handles: [max_results]u64,
 result_count: u8,
+/// True while a call uses this instance's stacks.
+running: bool,
 
 /// Allocations owned by an in-progress `spawn`. On early errors
 /// `cleanupSpawnFailure` frees them directly; once the Core is complete,
@@ -643,6 +647,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
         .funcrefs = funcrefs,
         .result_handles = @splat(0),
         .result_count = 0,
+        .running = false,
     };
 
     try inst.linkImports(raw, options);
@@ -692,6 +697,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
             error.ArgumentCountMismatch,
             error.ArgumentTypeMismatch,
             error.TooManyResults,
+            error.ReentrantCall,
             => unreachable,
             else => |spawn_trap| {
                 const info = inst.trap_info;
@@ -704,6 +710,7 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 }
 
 pub fn deinit(self: *Instance) void {
+    assert(!self.running);
     const gpa = self.gpa;
     self.releaseResults();
     gpa.free(self.values);
@@ -729,6 +736,7 @@ pub fn call(self: *Instance, name: []const u8, args: anytype) CallError!Results 
 }
 
 pub fn callValues(self: *Instance, name: []const u8, args: []const Value) CallError!Results {
+    if (self.running) return error.ReentrantCall;
     self.trap_info = .zero;
     const entry = self.findExport(name) orelse return error.UnknownExport;
     if (entry.kind != .func) return error.ExportNotFunction;
@@ -742,7 +750,11 @@ pub fn callFunc(self: *Instance, func_index: u32, args: []const Value) CallError
 
 /// Calls `ref` on this instance's stacks. The function may belong to another
 /// instance; it runs with its owner's memory, globals, limits, and fuel.
+/// Funcrefs in the returned `Results` stay valid until the next call on this
+/// instance or its `deinit`, and that call may consume them.
 pub fn callRef(self: *Instance, ref: FuncRef, args: []const Value) CallError!Results {
+    // The running call owns the stacks and the outcome fields, so check first.
+    if (self.running) return error.ReentrantCall;
     self.trap_info = .zero;
     self.exit_code = null;
 
@@ -762,6 +774,8 @@ pub fn callRef(self: *Instance, ref: FuncRef, args: []const Value) CallError!Res
         return error.OperandStackExhausted;
     }
 
+    self.running = true;
+    defer self.running = false;
     enterExecution();
     defer leaveExecution();
     // Cores released here stay allocated until the call ends, so `ref` and
@@ -3443,6 +3457,7 @@ fn buildRefRelay(gpa: Allocator, w: *TestWasm) !void {
     w.codeSection(&.{ &own, &get, &run, &pass });
 }
 
+/// Records its argument and answers with `reply`, or the argument when null.
 const RefCallback = struct {
     seen: ?FuncRef = null,
     reply: ?FuncRef = null,
@@ -3450,7 +3465,7 @@ const RefCallback = struct {
     fn call(view: *Call) Trap!void {
         const self = view.context(RefCallback);
         self.seen = view.arg(0).funcref;
-        view.setResult(0, .{ .funcref = self.reply });
+        view.setResult(0, .{ .funcref = self.reply orelse self.seen });
     }
 };
 
@@ -3558,4 +3573,117 @@ test "an imported wasm function has its provider's identity" {
     defer c.deinit();
     try testing.expectEqual(@as(?FuncRef, f), c.funcRef(0));
     try testing.expectEqual(@as(i32, 42), (try c.call("run", .{})).single().i32);
+}
+
+const ResultUse = enum { callee, argument, callback };
+
+/// Leaves B's Results as the only holder of A's function, then uses it in B's
+/// next call, the one that releases those Results.
+fn checkResultUse(use: ResultUse) !void {
+    const gpa = testing.allocator;
+    var provider_wire: TestWasm = undefined;
+    defer provider_wire.deinit();
+    try buildRefProvider(gpa, &provider_wire);
+    var module_a: Module = try .compile(gpa, provider_wire.list.items, .{});
+    var a: Instance = try .spawn(gpa, &module_a, .{});
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = a.exportFunc("f") });
+    defer global.deinit();
+    a.deinit();
+    module_a.deinit();
+
+    var callback: RefCallback = .{};
+    var relay_wire: TestWasm = undefined;
+    defer relay_wire.deinit();
+    try buildRefRelay(gpa, &relay_wire);
+    var module_b: Module = try .compile(gpa, relay_wire.list.items, .{});
+    defer module_b.deinit();
+    const imports = [_]Import{
+        .{ .module = "env", .name = "cb", .func = &RefCallback.call, .context = &callback },
+        .{ .module = "env", .name = "g", .global = &global },
+    };
+    var b: Instance = try .spawn(gpa, &module_b, .{ .imports = &imports });
+    defer b.deinit();
+
+    const f = (try b.call("get", .{})).single().funcref.?;
+    const owner = Core.of(f);
+    try global.setValue(.{ .funcref = null });
+    try testing.expectEqual(@as(u32, 1), owner.refs);
+
+    switch (use) {
+        .callee => {
+            const results = try b.callRef(f, &.{});
+            try testing.expectEqual(@as(i32, 42), results.single().i32);
+        },
+        .argument => {
+            const results = try b.call("run", .{f});
+            try testing.expectEqual(@as(i32, 42), results.single().i32);
+        },
+        .callback => {
+            const passed = (try b.call("pass", .{f})).single().funcref;
+            try testing.expectEqual(@as(?FuncRef, f), callback.seen);
+            try testing.expectEqual(@as(?FuncRef, f), passed);
+            // The new Results hold it now.
+            try testing.expectEqual(@as(u32, 1), owner.refs);
+            try testing.expectEqual(@as(i32, 42), (try b.callRef(f, &.{})).single().i32);
+        },
+    }
+}
+
+test "the next call can consume a funcref only the previous results hold" {
+    for (std.enums.values(ResultUse)) |use| try checkResultUse(use);
+}
+
+const ReentrantCallback = struct {
+    inst: ?*Instance = null,
+    outcomes: [3]?CallError = @splat(null),
+
+    fn call(view: *Call) Trap!void {
+        const self = view.context(ReentrantCallback);
+        const inst = self.inst.?;
+        const own = inst.exportFunc("own").?;
+        self.outcomes = .{
+            failure(inst.call("own", .{})),
+            failure(inst.callFunc(own.func_index, &.{})),
+            failure(inst.callRef(own, &.{})),
+        };
+        view.setResult(0, view.arg(0));
+    }
+
+    fn failure(result: CallError!Results) ?CallError {
+        return if (result) |_| null else |err| err;
+    }
+};
+
+test "a host function cannot reenter the instance that is running it" {
+    const gpa = testing.allocator;
+    var global: Global = .init(.funcref, .mutable, .{ .funcref = null });
+    defer global.deinit();
+    var callback: ReentrantCallback = .{};
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildRefRelay(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+    const imports = [_]Import{
+        .{ .module = "env", .name = "cb", .func = &ReentrantCallback.call, .context = &callback },
+        .{ .module = "env", .name = "g", .global = &global },
+    };
+    var inst: Instance = try .spawn(gpa, &module, .{ .imports = &imports });
+    defer inst.deinit();
+    callback.inst = &inst;
+    const own = inst.exportFunc("own").?;
+    const rejected: [3]?CallError = @splat(error.ReentrantCall);
+
+    // From a wasm frame, and from a host function called directly, which has
+    // no frame. The outer call keeps its argument and result either way.
+    const passed = (try inst.call("pass", .{own})).single().funcref;
+    try testing.expectEqual(rejected, callback.outcomes);
+    try testing.expectEqual(@as(?FuncRef, own), passed);
+
+    callback.outcomes = @splat(null);
+    const direct = (try inst.callFunc(0, &.{.{ .funcref = own }})).single().funcref;
+    try testing.expectEqual(rejected, callback.outcomes);
+    try testing.expectEqual(@as(?FuncRef, own), direct);
+
+    try testing.expectEqual(@as(i32, 7), (try inst.call("own", .{})).single().i32);
 }
