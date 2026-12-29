@@ -238,15 +238,29 @@ fn isNullRef(ref: ?wasm.FuncRef) bool {
     return ref == null;
 }
 
+/// Resolves a script `ref.func` operand to a function of the instance the
+/// action ran on. Null when that instance has no such function.
+fn resolveRef(handle: ?*const Handle, ref: script.Ref) ?wasm.FuncRef {
+    const h = handle orelse return null;
+    const index = switch (ref) {
+        .any => return null,
+        .index => |index| index,
+        .name => |name| resolveFuncByName(h.module, name) orelse return null,
+    };
+    return h.inst.funcRef(index);
+}
+
+/// `handle` is the instance that produced `actual`; it gives `ref.func`
+/// expectations their owner.
 pub fn valueMatches(
     actual: wasm.Value,
     expected: script.Value,
-    module: ?*const wasm.Module,
+    handle: ?*const Handle,
 ) bool {
     return switch (expected) {
         .either => |alts| blk: {
             for (alts) |alt| {
-                if (valueMatches(actual, alt, module)) break :blk true;
+                if (valueMatches(actual, alt, handle)) break :blk true;
             }
             break :blk false;
         },
@@ -297,11 +311,9 @@ pub fn valueMatches(
         .funcref_ref => |want| switch (actual) {
             .funcref => |got| switch (want) {
                 .any => !isNullRef(got),
-                .index => |index| got != null and got.? == index,
-                .name => |name| blk: {
-                    const m = module orelse break :blk false;
-                    const index = resolveFuncByName(m, name) orelse break :blk false;
-                    break :blk got != null and got.? == index;
+                .index, .name => blk: {
+                    const ref = resolveRef(handle, want) orelse break :blk false;
+                    break :blk got == ref;
                 },
             },
             else => false,
@@ -485,8 +497,8 @@ fn describeWasmValue(buf: []u8, value: wasm.Value) []const u8 {
         .i64 => |v| std.mem.print(buf, "i64({d})", .{v}) catch "i64",
         .f32 => |v| std.mem.print(buf, "f32(0x{x})", .{@as(u32, @bitCast(v))}) catch "f32",
         .f64 => |v| std.mem.print(buf, "f64(0x{x})", .{@as(u64, @bitCast(v))}) catch "f64",
-        .funcref => |r| if (r) |i|
-            std.mem.print(buf, "funcref({d})", .{i}) catch "funcref"
+        .funcref => |r| if (r) |ref|
+            std.mem.print(buf, "funcref({d})", .{ref.func_index}) catch "funcref"
         else
             "funcref(null)",
     };
@@ -723,7 +735,7 @@ pub const FailureSink = struct {
     }
 };
 
-const Handle = struct {
+pub const Handle = struct {
     module: *wasm.Module,
     inst: *wasm.Instance,
 };
@@ -1002,8 +1014,8 @@ const Runner = struct {
         const provider = self.registrations.get(module_name) orelse return null;
         const inst = provider.inst;
         var binding: wasm.Import = .{ .module = module_name, .name = name };
-        if (inst.funcIndex(name)) |index| {
-            binding.wasm_func = .{ .target = @ptrCast(inst.core), .func_index = index };
+        if (inst.exportFunc(name)) |func| {
+            binding.wasm_func = func;
         } else if (inst.exportGlobal(name)) |global| {
             binding.global = global;
         } else if (inst.exportMemory(name)) |memory| {
@@ -1200,7 +1212,7 @@ const Runner = struct {
                 var args: std.ArrayList(wasm.Value) = .empty;
                 defer args.deinit(self.gpa);
                 for (inv.args) |arg| {
-                    const converted = convertArgument(arg, handle.module) catch |err| {
+                    const converted = convertArgument(arg, handle) catch |err| {
                         switch (err) {
                             error.UnsupportedArgument => {
                                 self.fail(
@@ -1209,10 +1221,10 @@ const Runner = struct {
                                     .{inv.name},
                                 );
                             },
-                            error.UnknownFunctionName => {
+                            error.UnknownFunction => {
                                 self.fail(
                                     line,
-                                    "invoke \"{s}\": cannot resolve funcref name",
+                                    "invoke \"{s}\": no such function for ref.func",
                                     .{inv.name},
                                 );
                             },
@@ -1259,10 +1271,9 @@ const Runner = struct {
                     });
                     return error.CommandFailed;
                 }
-                const module: ?*const wasm.Module =
-                    if (self.resolveInstance(a.action.moduleId())) |h| h.module else null;
+                const handle = self.resolveInstance(a.action.moduleId());
                 for (actual, a.expected, 0..) |act, exp, i| {
-                    if (!valueMatches(act, exp, module)) {
+                    if (!valueMatches(act, exp, handle)) {
                         var abuf: [64]u8 = undefined;
                         var ebuf: [64]u8 = undefined;
                         self.fail(line, "assert_return result {d}: expected {s}, got {s}", .{
@@ -1471,7 +1482,7 @@ const Runner = struct {
 
 fn convertArgument(
     value: script.Value,
-    module: *const wasm.Module,
+    handle: *const Handle,
 ) !wasm.Value {
     return switch (value) {
         .i32 => |v| .{ .i32 = v },
@@ -1487,11 +1498,10 @@ fn convertArgument(
         => error.UnsupportedArgument,
         .funcref_null => .{ .funcref = null },
         .funcref_ref => |ref| switch (ref) {
-            .index => |index| .{ .funcref = index },
-            .name => |name| .{
-                .funcref = resolveFuncByName(module, name) orelse return error.UnknownFunctionName,
-            },
             .any => error.UnsupportedArgument,
+            .index, .name => .{
+                .funcref = resolveRef(handle, ref) orelse return error.UnknownFunction,
+            },
         },
         .externref, .externref_null, .either => error.UnsupportedArgument,
     };
@@ -1639,49 +1649,58 @@ test "value matching: NaNs canonical, arithmetic and exact bits" {
     try testing.expect(!valueMatches(payload64, .f64_nan_canonical, null));
 }
 
-test "value matching: either and funcref" {
+test "value matching: either" {
     const alts = [_]script.Value{ .{ .i32 = 1 }, .{ .i32 = 2 } };
     try testing.expect(valueMatches(.{ .i32 = 2 }, .{ .either = &alts }, null));
     try testing.expect(!valueMatches(.{ .i32 = 3 }, .{ .either = &alts }, null));
-
-    try testing.expect(valueMatches(.{ .funcref = null }, .funcref_null, null));
-    try testing.expect(!valueMatches(.{ .funcref = 0 }, .funcref_null, null));
-    try testing.expect(valueMatches(.{ .funcref = 0 }, .{ .funcref_ref = .any }, null));
-    try testing.expect(!valueMatches(.{ .funcref = null }, .{ .funcref_ref = .any }, null));
-    try testing.expect(valueMatches(.{ .funcref = 3 }, .{ .funcref_ref = .{
-        .index = 3,
-    } }, null));
-    try testing.expect(!valueMatches(.{ .funcref = 3 }, .{ .funcref_ref = .{
-        .index = 4,
-    } }, null));
-    // A name that does not resolve matches nothing.
-    try testing.expect(!valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
-        .name = "$missing",
-    } }, null));
-    try testing.expect(!valueMatches(.{ .funcref = null }, .{ .funcref_ref = .{
-        .name = "$missing",
-    } }, null));
 }
 
-test "value matching resolves function names through the name section" {
+test "funcref matching needs the same function of the same instance" {
+    const gpa = testing.allocator;
+    // Two `() -> ()` functions, named f and g.
     const bytes = "\x00asm\x01\x00\x00\x00" ++
         "\x01\x04\x01\x60\x00\x00" ++
-        "\x03\x02\x01\x00" ++
-        "\x0a\x04\x01\x02\x00\x0b" ++
-        "\x00\x0b\x04name\x01\x04\x01\x00\x01f";
-    var module = try wasm.Module.compile(testing.allocator, bytes, .{});
+        "\x03\x03\x02\x00\x00" ++
+        "\x0a\x07\x02\x02\x00\x0b\x02\x00\x0b" ++
+        "\x00\x0e\x04name\x01\x07\x02\x00\x01f\x01\x01g";
+    var module = try wasm.Module.compile(gpa, bytes, .{});
     defer module.deinit();
-    try testing.expectEqualStrings("f", module.functionName(0).?);
-    try testing.expect(valueMatches(.{ .funcref = 0 }, .{ .funcref_ref = .{
-        .name = "$f",
-    } }, &module));
-    try testing.expect(!valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
-        .name = "$f",
-    } }, &module));
-    // A name the module does not have matches nothing.
-    try testing.expect(!valueMatches(.{ .funcref = 1 }, .{ .funcref_ref = .{
-        .name = "$other",
-    } }, &module));
+    var inst = try wasm.Instance.spawn(gpa, &module, .{});
+    defer inst.deinit();
+    var other = try wasm.Instance.spawn(gpa, &module, .{});
+    defer other.deinit();
+    const handle: Handle = .{ .module = &module, .inst = &inst };
+
+    const f: wasm.Value = .{ .funcref = inst.funcRef(0).? };
+    const none: wasm.Value = .{ .funcref = null };
+    const any: script.Value = .{ .funcref_ref = .any };
+    const index_0: script.Value = .{ .funcref_ref = .{ .index = 0 } };
+    const index_1: script.Value = .{ .funcref_ref = .{ .index = 1 } };
+    const name_f: script.Value = .{ .funcref_ref = .{ .name = "$f" } };
+    const name_g: script.Value = .{ .funcref_ref = .{ .name = "$g" } };
+    const missing: script.Value = .{ .funcref_ref = .{ .name = "$missing" } };
+
+    try testing.expect(valueMatches(none, .funcref_null, &handle));
+    try testing.expect(!valueMatches(f, .funcref_null, &handle));
+    try testing.expect(valueMatches(f, any, &handle));
+    try testing.expect(!valueMatches(none, any, &handle));
+
+    try testing.expect(valueMatches(f, index_0, &handle));
+    try testing.expect(valueMatches(f, name_f, &handle));
+    try testing.expect(!valueMatches(f, index_1, &handle));
+    try testing.expect(!valueMatches(f, name_g, &handle));
+    // A name that does not resolve matches nothing, not even null.
+    try testing.expect(!valueMatches(f, missing, &handle));
+    try testing.expect(!valueMatches(none, missing, &handle));
+
+    // Function 0 of another instance has the same index and is not a match.
+    const foreign: wasm.Value = .{ .funcref = other.funcRef(0).? };
+    try testing.expect(!valueMatches(foreign, index_0, &handle));
+    try testing.expect(!valueMatches(foreign, name_f, &handle));
+
+    const argument = try convertArgument(name_g, &handle);
+    try testing.expect(argument.funcref == inst.funcRef(1).?);
+    try testing.expectError(error.UnknownFunction, convertArgument(missing, &handle));
 }
 
 test "trap message mapping" {
