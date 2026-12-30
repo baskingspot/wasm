@@ -448,11 +448,18 @@ memory, tables, and globals stay on one thread. One immutable Module can retain
 and release its atomic backing references from concurrent spawns. A Core with
 `external_refs > 0` is a root; reachability follows internal edges --
 `retained_imports` and foreign owned handles stored in the Core's defined
-tables and funcref globals. `releaseExternal` decrements `refs` and
-`external_refs`; when `refs` hits 0 it destroys the Core, and when
-`external_refs` hits 0 with `refs > 0` (and not already inside a collection)
-it runs `collectUnreachable`: mark from all `external_refs > 0` roots,
-mark unreachable Cores `gc_collecting`, clear edges among collected Cores
+tables and funcref globals. A release that leaves `refs` at 0 destroys the
+Core, or defers that to the collector while guest code runs, because stack
+slots hold uncounted references. A release that leaves `refs > 0` and
+`external_refs == 0` schedules a collection: the dropped reference may be the
+last edge into a cycle. A Core with a live Instance is a root, so releasing an
+edge to it never scans. `Funcref.hold` and `unhold` defer a scheduled
+collection to the outermost `unhold`, which runs it once. `Core.destroy`,
+`Table.deinit`, `Table.fill`, `Table.copyFrom`, `Instance.deinit`, `spawn`, and
+guest execution hold, so the collector never sees a stale table entry or a
+partly destroyed Core. `collectUnreachable` has four steps: mark from all
+`external_refs > 0` roots, mark unreachable Cores `gc_collecting`, clear edges
+among collected Cores
 (drop collected targets from `retained_imports`, zero table entries and
 funcref global slots pointing at collected Cores) so teardown deinit never
 touches freed memory, then call `destroy` on each collected Core. This
@@ -467,8 +474,8 @@ Results. That Instance releases the previous generation after entering its
 next call and during deinit. Execution deferral keeps those handles valid while
 the next call consumes them through arguments, callbacks, or a trap. Calls on
 unrelated Instances do not affect Results. Store a funcref in a Table or Global
-for ownership beyond the returning Instance's next call or deinit. A dirty flag
-limits the exit collection to calls that released a root or final reference.
+for ownership beyond the returning Instance's next call or deinit. The exit
+collection runs only if the call left a Core with no external reference.
 
 The `Instance` fields visible to the interpreter:
 
@@ -1086,7 +1093,7 @@ pass arguments through `-- {{ ARGS }}`.
   Failed spawns and `Instance.deinit` share the same allocation-free release
   path. Spawn retains the existing immutable compiled backing, so escaped
   handles never depend on caller Module storage or a teardown recompile.
-  When the last external root drops but internal references remain,
+  When a release leaves a Core with internal references only,
   `collectUnreachable` mark-and-sweeps unreachable cycles, clearing edges among
   collected Cores before destroying them. Deferred execution destruction and
   Instance-owned Results protect borrowed frames, stack handles, and returned
