@@ -3,14 +3,16 @@
 //! Takes the guest artifacts and the `examples/run.zig` executable as
 //! arguments, either positionally in the order build.zig passes them:
 //!
-//!   check <hello-native> <args-env-file-native> <hello-wasm>
-//!         <args-env-file-wasm> <freestanding-wasm> <run>
+//!   check <hello-native> <args-env-file-native> <stdio-native>
+//!         <hello-wasm> <args-env-file-wasm> <stdio-wasm>
+//!         <freestanding-wasm> <run>
 //!
-//! or with flags (`--native-hello`, `--native-args`, `--wasm-hello`,
-//! `--wasm-args`, `--freestanding`, `--run`).
+//! or with flags (`--native-hello`, `--native-args`, `--native-stdio`,
+//! `--wasm-hello`, `--wasm-args`, `--wasm-stdio`, `--freestanding`, `--run`).
 //!
-//! Compares the native and wasm runs of `hello` and `args_env_file` (exit
-//! status, stdout, stderr), then exercises the freestanding exports directly.
+//! Compares the native and wasm runs of `hello`, `args_env_file`, and the
+//! stdio modes (exit status, stdout, stderr), then exercises the freestanding
+//! exports directly.
 
 const std = @import("std");
 
@@ -20,10 +22,15 @@ const max_module_bytes = 64 * 1024 * 1024;
 const env_name = "WASM_ACCEPT_ENV";
 const env_value = "beta";
 const guest_arg = "alpha";
+const stdio_echo_input =
+    "stdin to stdout through File.Reader.init and File.Writer.init\nsecond line\n";
+const vectors_input = "abc";
 
 const usage =
-    \\usage: check <hello-native> <args-native> <hello-wasm> <args-wasm> <freestanding> <run>
-    \\   or: check --native-hello P --native-args P --wasm-hello P --wasm-args P
+    \\usage: check <hello-native> <args-native> <stdio-native> <hello-wasm>
+    \\             <args-wasm> <stdio-wasm> <freestanding> <run>
+    \\   or: check --native-hello P --native-args P --native-stdio P
+    \\              --wasm-hello P --wasm-args P --wasm-stdio P
     \\              --freestanding P --run P
     \\
 ;
@@ -31,8 +38,10 @@ const usage =
 const Paths = struct {
     native_hello: []const u8,
     native_args: []const u8,
+    native_stdio: []const u8,
     wasm_hello: []const u8,
     wasm_args: []const u8,
+    wasm_stdio: []const u8,
     freestanding: []const u8,
     run: []const u8,
 };
@@ -40,8 +49,10 @@ const Paths = struct {
 const Pending = struct {
     native_hello: ?[]const u8 = null,
     native_args: ?[]const u8 = null,
+    native_stdio: ?[]const u8 = null,
     wasm_hello: ?[]const u8 = null,
     wasm_args: ?[]const u8 = null,
+    wasm_stdio: ?[]const u8 = null,
     freestanding: ?[]const u8 = null,
     run: ?[]const u8 = null,
 };
@@ -142,8 +153,10 @@ pub fn main(init: std.process.Init) !u8 {
     const paths: Paths = .{
         .native_hello = try absolutePath(arena, cwd, raw.native_hello),
         .native_args = try absolutePath(arena, cwd, raw.native_args),
+        .native_stdio = try absolutePath(arena, cwd, raw.native_stdio),
         .wasm_hello = try absolutePath(arena, cwd, raw.wasm_hello),
         .wasm_args = try absolutePath(arena, cwd, raw.wasm_args),
+        .wasm_stdio = try absolutePath(arena, cwd, raw.wasm_stdio),
         .freestanding = try absolutePath(arena, cwd, raw.freestanding),
         .run = try absolutePath(arena, cwd, raw.run),
     };
@@ -170,7 +183,7 @@ pub fn main(init: std.process.Init) !u8 {
         .nonce = nonce,
     };
 
-    const total = 3;
+    const total = 5;
     var failed: usize = 0;
 
     const hello_run_argv = [_][]const u8{ paths.run, "run", paths.wasm_hello };
@@ -200,6 +213,24 @@ pub fn main(init: std.process.Init) !u8 {
     )) {
         failed += 1;
     }
+    if (!try checkStdioCase(
+        &ctx,
+        "stdio_echo",
+        "echo",
+        stdio_echo_input,
+        .close,
+    )) {
+        failed += 1;
+    }
+    if (!try checkStdioCase(
+        &ctx,
+        "stdin_vectors",
+        "vectors",
+        vectors_input,
+        .keep_open,
+    )) {
+        failed += 1;
+    }
     if (!try checkFreestanding(&ctx)) failed += 1;
 
     try out.print("acceptance: {d}/{d} passed\n", .{ total - failed, total });
@@ -208,14 +239,16 @@ pub fn main(init: std.process.Init) !u8 {
 
 fn parsePaths(args: []const [:0]const u8) error{BadArgs}!Paths {
     if (args.len >= 2 and !std.mem.startsWith(u8, args[1], "--")) {
-        if (args.len != 7) return error.BadArgs;
+        if (args.len != 9) return error.BadArgs;
         return .{
             .native_hello = args[1],
             .native_args = args[2],
-            .wasm_hello = args[3],
-            .wasm_args = args[4],
-            .freestanding = args[5],
-            .run = args[6],
+            .native_stdio = args[3],
+            .wasm_hello = args[4],
+            .wasm_args = args[5],
+            .wasm_stdio = args[6],
+            .freestanding = args[7],
+            .run = args[8],
         };
     }
 
@@ -230,10 +263,14 @@ fn parsePaths(args: []const [:0]const u8) error{BadArgs}!Paths {
             pending.native_hello = value;
         } else if (std.mem.eql(u8, flag, "--native-args")) {
             pending.native_args = value;
+        } else if (std.mem.eql(u8, flag, "--native-stdio")) {
+            pending.native_stdio = value;
         } else if (std.mem.eql(u8, flag, "--wasm-hello")) {
             pending.wasm_hello = value;
         } else if (std.mem.eql(u8, flag, "--wasm-args")) {
             pending.wasm_args = value;
+        } else if (std.mem.eql(u8, flag, "--wasm-stdio")) {
+            pending.wasm_stdio = value;
         } else if (std.mem.eql(u8, flag, "--freestanding")) {
             pending.freestanding = value;
         } else if (std.mem.eql(u8, flag, "--run")) {
@@ -246,8 +283,10 @@ fn parsePaths(args: []const [:0]const u8) error{BadArgs}!Paths {
     return .{
         .native_hello = pending.native_hello orelse return error.BadArgs,
         .native_args = pending.native_args orelse return error.BadArgs,
+        .native_stdio = pending.native_stdio orelse return error.BadArgs,
         .wasm_hello = pending.wasm_hello orelse return error.BadArgs,
         .wasm_args = pending.wasm_args orelse return error.BadArgs,
+        .wasm_stdio = pending.wasm_stdio orelse return error.BadArgs,
         .freestanding = pending.freestanding orelse return error.BadArgs,
         .run = pending.run orelse return error.BadArgs,
     };
@@ -354,6 +393,142 @@ fn checkOutputCase(
         try printDiff(ctx.out, native.stderr, wasm_run.stderr);
     }
     return false;
+}
+
+const StdinMode = enum { close, keep_open };
+
+const StdinRun = struct {
+    term: std.process.Child.Term,
+    stdout: []u8,
+    stderr: []u8,
+};
+
+fn runWithStdin(
+    ctx: *Context,
+    argv: []const []const u8,
+    input: []const u8,
+    mode: StdinMode,
+) !StdinRun {
+    var child = try std.process.spawn(ctx.io, .{
+        .argv = argv,
+        .environ_map = ctx.env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    defer child.kill(ctx.io);
+
+    if (input.len != 0) try child.stdin.?.writeStreamingAll(ctx.io, input);
+    if (mode == .close) {
+        child.stdin.?.close(ctx.io);
+        child.stdin = null;
+    }
+
+    var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
+    var multi_reader: std.Io.File.MultiReader = undefined;
+    multi_reader.init(
+        ctx.gpa,
+        ctx.io,
+        multi_reader_buffer.toStreams(),
+        &.{ child.stdout.?, child.stderr.? },
+    );
+    defer multi_reader.deinit();
+
+    const timeout: std.Io.Timeout = .{ .duration = .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    } };
+    while (multi_reader.fill(64, timeout)) |_| {} else |err| switch (err) {
+        error.EndOfStream => {},
+        error.Timeout => return error.Timeout,
+        else => |e| return e,
+    }
+    try multi_reader.checkAnyError();
+
+    const term = try child.wait(ctx.io);
+    const stdout = try multi_reader.toOwnedSlice(0);
+    errdefer ctx.gpa.free(stdout);
+    const stderr = try multi_reader.toOwnedSlice(1);
+    return .{ .term = term, .stdout = stdout, .stderr = stderr };
+}
+
+fn checkStdioCase(
+    ctx: *Context,
+    label: []const u8,
+    mode: []const u8,
+    input: []const u8,
+    stdin_mode: StdinMode,
+) !bool {
+    const native_argv = [_][]const u8{ ctx.paths.native_stdio, mode };
+    const wasm_argv = [_][]const u8{
+        ctx.paths.run,
+        "run",
+        ctx.paths.wasm_stdio,
+        "--",
+        mode,
+    };
+
+    const native_run = runWithStdin(ctx, &native_argv, input, stdin_mode) catch |err| {
+        try reportStdinFailure(ctx, label, "native", err);
+        return false;
+    };
+    defer ctx.gpa.free(native_run.stdout);
+    defer ctx.gpa.free(native_run.stderr);
+
+    const wasm_run = runWithStdin(ctx, &wasm_argv, input, stdin_mode) catch |err| {
+        try reportStdinFailure(ctx, label, "wasm", err);
+        return false;
+    };
+    defer ctx.gpa.free(wasm_run.stdout);
+    defer ctx.gpa.free(wasm_run.stderr);
+
+    const native_ok = native_run.term.success();
+    const wasm_ok = wasm_run.term.success();
+    const stdout_ok = std.mem.eql(u8, native_run.stdout, wasm_run.stdout);
+    const stderr_ok = std.mem.eql(u8, native_run.stderr, wasm_run.stderr);
+    if (native_ok and wasm_ok and stdout_ok and stderr_ok) {
+        try ctx.out.print("PASS {s}\n", .{label});
+        return true;
+    }
+
+    try ctx.out.print("FAIL {s}\n", .{label});
+    if (!native_ok or !wasm_ok) {
+        try ctx.out.writeAll("  native term: ");
+        try native_run.term.format(ctx.out);
+        try ctx.out.writeByte('\n');
+        try ctx.out.writeAll("  wasm term:   ");
+        try wasm_run.term.format(ctx.out);
+        try ctx.out.writeByte('\n');
+    }
+    if (!stdout_ok) {
+        try ctx.out.writeAll("  stdout differs:\n");
+        try printDiff(ctx.out, native_run.stdout, wasm_run.stdout);
+    }
+    if (!stderr_ok) {
+        try ctx.out.writeAll("  stderr differs:\n");
+        try printDiff(ctx.out, native_run.stderr, wasm_run.stderr);
+    }
+    return false;
+}
+
+fn reportStdinFailure(
+    ctx: *Context,
+    label: []const u8,
+    which: []const u8,
+    err: anyerror,
+) !void {
+    if (err == error.Timeout) {
+        try ctx.out.print("FAIL {s}: {s} timed out waiting for output\n", .{
+            label,
+            which,
+        });
+        return;
+    }
+    try ctx.out.print("FAIL {s}: {s} run failed: {s}\n", .{
+        label,
+        which,
+        @errorName(err),
+    });
 }
 
 fn printDiff(out: *std.Io.Writer, native: []const u8, wasm_out: []const u8) !void {

@@ -129,6 +129,14 @@ pub fn build(b: *std.Build) void {
             .optimize = .ReleaseSmall,
         }),
     });
+    const stdio_wasm = b.addExecutable(.{
+        .name = "stdio",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/stdio.zig"),
+            .target = wasi_target,
+            .optimize = .ReleaseSmall,
+        }),
+    });
     const freestanding_wasm = b.addExecutable(.{
         .name = "freestanding",
         .root_module = b.createModule(.{
@@ -155,6 +163,14 @@ pub fn build(b: *std.Build) void {
         .name = "args_env_file_native",
         .root_module = b.createModule(.{
             .root_source_file = b.path("test/acceptance/src/args_env_file.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSmall,
+        }),
+    });
+    const stdio_native = b.addExecutable(.{
+        .name = "stdio_native",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("test/acceptance/src/stdio.zig"),
             .target = b.graph.host,
             .optimize = .ReleaseSmall,
         }),
@@ -194,8 +210,10 @@ pub fn build(b: *std.Build) void {
     run_check.setCwd(b.path("."));
     run_check.addFileArg(hello_native.getEmittedBin());
     run_check.addFileArg(args_env_file_native.getEmittedBin());
+    run_check.addFileArg(stdio_native.getEmittedBin());
     run_check.addFileArg(hello_wasm.getEmittedBin());
     run_check.addFileArg(args_env_file_wasm.getEmittedBin());
+    run_check.addFileArg(stdio_wasm.getEmittedBin());
     run_check.addFileArg(freestanding_wasm.getEmittedBin());
 
     // Everything that imports `cli` stays inside this block: on the first

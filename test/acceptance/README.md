@@ -8,9 +8,9 @@ cache, never the repo.
 
 `build.zig` builds everything and runs `test/acceptance/check.zig`:
 
-- `test/acceptance/src/hello.zig` and `args_env_file.zig` are cross-compiled
-  to `wasm32-wasi` (`-O ReleaseSmall`, CPU model `lime1`) and also built for
-  the host natively for output comparison.
+- `test/acceptance/src/hello.zig`, `args_env_file.zig`, and `stdio.zig` are
+  cross-compiled to `wasm32-wasi` (`-O ReleaseSmall`, CPU model `lime1`) and
+  also built for the host natively for output comparison.
 - `test/acceptance/src/freestanding.zig` is cross-compiled to
   `wasm32-freestanding` (`-O ReleaseSmall`, `lime1`, entry disabled,
   `-rdynamic`).
@@ -33,11 +33,11 @@ cache, never the repo.
     integer or float arguments and prints `result: <valtype> <value>` (or
     `result[i]: ...` for several results).
 - `test/acceptance/check.zig` is built for the host with the `wasm` module and
-  receives the six artifact paths as positional arguments:
-  `hello_native args_env_file_native hello_wasm args_env_file_wasm
-  freestanding_wasm run` (the same set is accepted via `--native-hello`,
-  `--native-args`, `--wasm-hello`, `--wasm-args`, `--freestanding`,
-  `--run`).
+  receives the eight artifact paths as positional arguments:
+  `hello_native args_env_file_native stdio_native hello_wasm
+  args_env_file_wasm stdio_wasm freestanding_wasm run` (the same set is
+  accepted via `--native-hello`, `--native-args`, `--native-stdio`,
+  `--wasm-hello`, `--wasm-args`, `--wasm-stdio`, `--freestanding`, `--run`).
 
 For `hello` and `args_env_file`, `check` creates two fresh sandbox directories
 under `/tmp` (each with a `scratch/` subdirectory), runs the native binary
@@ -51,11 +51,21 @@ run run --dir scratch --env WASM_ACCEPT_ENV=beta <args_env_file_wasm> -- alpha
 
 The `run` child gets an empty host environment, so `args_env_file` only sees
 `WASM_ACCEPT_ENV=beta` through `--env`. `check` compares exit success, stdout
-bytes, and stderr bytes and removes the sandboxes. For `freestanding`, it
-compiles and spawns the module with no imports and default limits and checks
-the exported functions directly. Each case prints `PASS` or `FAIL` (mismatches
-include the escaped byte strings), followed by an `acceptance: N/3 passed`
-summary; the process exits nonzero if any case fails.
+bytes, and stderr bytes and removes the sandboxes.
+
+For `stdio`, `check` spawns the native and wasm runs with a stdin pipe and
+compares exit status, stdout, and stderr. `stdio_echo` writes input and closes
+the pipe; the guest copies it to stdout through `std.Io.File.Reader.init` and
+`std.Io.File.Writer.init`. `stdin_vectors` writes the 3-byte first slice and
+keeps the pipe open; the guest reads with `readVec` over two caller buffers
+plus its internal buffer, so the WASI `fd_read` receives three iovecs. Each
+run has a 5-second read timeout, so a blocked stdin read fails the case
+instead of hanging the suite.
+
+For `freestanding`, `check` compiles and spawns the module with no imports and
+default limits and checks the exported functions directly. Each case prints
+`PASS` or `FAIL` (mismatches include the escaped byte strings), followed by an
+`acceptance: N/5 passed` summary; the process exits nonzero if any case fails.
 
 ## Manual recipes
 
@@ -66,6 +76,8 @@ zig build-exe test/acceptance/src/hello.zig -target wasm32-wasi \
     -O ReleaseSmall -femit-bin=/tmp/wasm-accept/hello.wasm
 zig build-exe test/acceptance/src/args_env_file.zig -target wasm32-wasi \
     -O ReleaseSmall -femit-bin=/tmp/wasm-accept/args_env_file.wasm
+zig build-exe test/acceptance/src/stdio.zig -target wasm32-wasi \
+    -O ReleaseSmall -femit-bin=/tmp/wasm-accept/stdio.wasm
 zig build-exe test/acceptance/src/freestanding.zig -target wasm32-freestanding \
     -fno-entry -rdynamic -O ReleaseSmall -femit-bin=/tmp/wasm-accept/freestanding.wasm
 ```
@@ -77,6 +89,8 @@ zig build-exe test/acceptance/src/hello.zig -O ReleaseSmall \
     -femit-bin=/tmp/wasm-accept/hello.native
 zig build-exe test/acceptance/src/args_env_file.zig -O ReleaseSmall \
     -femit-bin=/tmp/wasm-accept/args_env_file.native
+zig build-exe test/acceptance/src/stdio.zig -O ReleaseSmall \
+    -femit-bin=/tmp/wasm-accept/stdio.native
 ```
 
 To run one guest by hand, make a sandbox with a `scratch/` directory, build
@@ -141,10 +155,17 @@ Sizes and imports/exports from a small section parser over the emitted files.
   `hash(u32) -> u32` plus memory. Observed via Node `WebAssembly`:
   `add(2,3)=5`, `add(2147483647,1)=-2147483648`, `hash(0)=0`,
   `hash(1)=1753845952`, `hash(42)=388445122`, `hash(4294967295)=1734902346`.
+- `stdio.zig`: argv is `stdio [echo|vectors]`, default `echo`. Both modes use
+  `Io.File.Reader.init` and `Io.File.Writer.init` on stdin and stdout with
+  16-byte buffers. `echo` copies stdin to stdout until EOF. `vectors` reads
+  once with `readVec` over a 3-byte slice and an 8-byte slice, then prints
+  `read=<n> first=<bytes>\n`; with the 3-byte input `abc` and an open pipe it
+  prints `read=3 first=abc\n`.
 
 ## Verified
 
-Compiled all three with the commands above. Native `args_env_file` with
+Compiled `hello`, `args_env_file`, and `freestanding` with the commands above.
+Native `args_env_file` with
 `WASM_ACCEPT_ENV=beta ./args_env_file.native alpha` and Node 24.22.3 WASI
 preview1 (`args: ["args_env_file", "alpha"]`, `preopens: { scratch: ... }`)
 produced identical output (shown above), and `hello.wasm` ran under Node WASI
