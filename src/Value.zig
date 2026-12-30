@@ -116,12 +116,19 @@ pub const CompileOptions = struct {
 
 /// Filled by `Module.compile` and `Instance.spawn` on error. `offset` is an
 /// absolute byte offset in the module bytes; `detail` is a static string.
+/// `instance` identifies a runtime trap's owning instance when one exists.
 pub const Diagnostics = struct {
+    instance: ?u64,
     offset: u32,
     function: ?u32,
     detail: ?[]const u8,
 
-    pub const empty: Diagnostics = .{ .offset = 0, .function = null, .detail = null };
+    pub const empty: Diagnostics = .{
+        .instance = null,
+        .offset = 0,
+        .function = null,
+        .detail = null,
+    };
 };
 
 /// Decoded resizable limits shared with the binary format layer.

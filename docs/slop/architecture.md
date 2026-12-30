@@ -59,8 +59,8 @@ live in [wast-scope.md](wast-scope.md).
   `Core.destroy` releases every resource without allocating. A mark-and-sweep
   pass collects unreachable Core cycles after the last external root drops.
 - `std.Io` convenience for WASI ships in v1 (`Capabilities.initIo`/`bindIo`).
-- Name section: function-name subsection parsed at compile; trap info itself
-  stays `(function index, byte offset)`.
+- Name section: function-name subsection parsed at compile. Trap info carries
+  `(instance ID, function index, byte offset)`.
 
 ## Files and dependency direction
 
@@ -145,6 +145,7 @@ Instance.exportTable(self: *Instance, name: []const u8) ?*Table
 Instance.memory(self: *Instance) ?*Memory // memory 0, exported or not
 Instance.exitCode(self: *Instance) ?u32
 Instance.trap(self: *const Instance) TrapInfo
+Instance.id(self: *const Instance) u64
 Instance.fuel(self: *const Instance) u64
 ```
 
@@ -209,21 +210,32 @@ error, `MultiTableUnsupported` rejects a second table; `ThreadsUnsupported`
 covers shared-memory limits and atomics. `UnsupportedExternRef` is the
 decoder's externref error; the validator reports `ExternRefUnsupported`.
 
-`Diagnostics = struct { offset: u32 = 0, function: ?u32 = null, detail: ?[]const u8 = null }`.
-`offset` is an absolute byte offset in the module bytes (0 when not applicable);
-`function` is the module function index (imports counted) for body errors and
-for a start trap the spawn sets it from `trap_info.function` (the trapping
-function, which may be a callee of `start`, not the start index itself);
-`detail` is a static string, never allocated. `Module.compile` and
-`Instance.spawn` fill the caller-supplied `Diagnostics` on error.
+`Diagnostics = struct { instance: ?u64, offset: u32, function: ?u32, detail: ?[]const u8 }`.
+`Diagnostics.empty` sets `instance` and `function` to null, `offset` to zero,
+and `detail` to null. `instance` carries the runtime trap owner's
+`Instance.id`. Decode, validation, link, and segment errors leave it null.
+`offset` is an absolute byte offset in the module bytes, or zero when not
+applicable. `function` is the module function index, including imports. A
+start trap copies all three location fields from `trap_info`. `detail` is a
+static string that the runtime never allocates.
 
-`TrapInfo = struct { function: u32 = 0, offset: u32 = 0 }`. `offset` is the
-absolute byte offset in the module bytes of the trapping `Instr`; a host trap
-reports the `call` instruction's offset in the calling function. `Instance`
-clears and sets `trap()` at every `call`/spawn. `CallError.Exit` is not a trap:
-it means `requestExit` was called; `exitCode()` carries the code. If the start
-function exits during `spawn`, spawn returns the initialized `Instance` with
-`exitCode()` set and no further execution.
+A failed root spawn returns no `Instance` with its new ID. The diagnostics
+still locate the root module. A cross-instance start trap can carry the ID of
+an existing provider.
+
+`TrapInfo = struct { instance: u64, function: u32, offset: u32 }`.
+`TrapInfo.zero` has zero values and means no recorded trap. `instance`
+identifies the instance whose module contains `function` and `offset`.
+`Instance.id` returns a nonzero process-wide ID that is never reused. A nested
+host trap reports the `call` instruction in the calling function. A direct
+host-import trap reports the import declaration offset. Initial frame-entry
+exhaustion reports the callee's body offset. `Instance` clears and sets
+`trap()` at every `call` and spawn.
+
+`CallError.Exit` is not a trap. It means `requestExit` was called, and
+`exitCode()` carries the code. If the start function exits during `spawn`,
+spawn returns the initialized `Instance` with `exitCode()` set and no further
+execution.
 
 ## Decoded module (`RawModule.zig`, `Decoder.zig`)
 
@@ -378,6 +390,7 @@ point at the stable `Core` and its `funcrefs` slice, not at the `Instance`:
 
 ```zig
 pub const Core = struct {
+    id: u64,       // nonzero process-wide instance identity
     module: Module, // retains shared immutable compiled backing
     gpa: Allocator,
     limits: Limits,
@@ -477,8 +490,8 @@ core: *Core, funcrefs: []Funcref.Obj,
 but every cross-instance lookup uses the frame's `Core`.
 
 `FuncEntry = union(enum) { host: HostBinding, wasm: u32, foreign: Foreign }`:
-`HostBinding = struct { function: HostFn, context: ?*anyopaque, type_index: u32 }`;
-`wasm` is an index into `ValidatedModule.funcs`; `Foreign = struct { core: *Core,
+`HostBinding = struct { function: HostFn, context: ?*anyopaque, type_index: u32, offset: u32 }`.
+`wasm` is an index into `ValidatedModule.funcs`. `Foreign = struct { core: *Core,
 func_index: u32 }` is a function imported from another live instance (or from
 its own provider's index space). Imported functions are entries
 `[0, import_func_count)`, defined wasm functions follow.
@@ -487,7 +500,8 @@ its own provider's index space). Imported functions are entries
 `.host` or `.wasm` entry (chain cap 1024, acyclic by construction) and returns
 `Resolved = union(enum) { host: HostResolved, wasm: WasmResolved }` carrying
 the owning `Core`, the `HostBinding` or validated indices, and the resolved
-`FuncType`. `Frame = struct { inst: *Core, vfn: *const ValidatedFn, pc: u32,
+`FuncType`. `HostResolved` also carries the ultimate owner's function index.
+`Frame = struct { inst: *Core, vfn: *const ValidatedFn, pc: u32,
 base: u32, local_count: u32, func: u32 }`: `inst` is the owning instance's
 core; `vfn` is the validated body resolved when the frame is pushed; `func` is
 that core's function index, kept for `TrapInfo`. Every frame resolves memory,
@@ -585,7 +599,9 @@ max_memory_pages)` before calling `Memory.grow`; `table.grow` computes
 `min(table.max_elements, owner.limits.max_table_elements)` before calling
 `Table.grow`, then fills the new entries with the init operand (retaining
 handles through `Table.fill`). A cap check happens before any allocation;
-growth returns -1 (i32) at the cap or on allocation failure.
+growth returns -1 (i32) at the cap or on allocation failure. A zero delta
+returns the current size without applying the executing core's cap. Another
+instance can grow a shared object beyond that cap.
 
 Fuel: `interpreter.run` checks `frame.inst.fuel_remaining == 0` before every
 instruction and traps `FuelExhausted` with the current frame's function and
@@ -624,13 +640,15 @@ saturate. Integer div/rem precheck zero (`IntegerDivideByZero`) and
 arithmetic wraps. Numeric ops live in `numeric.zig` as pure functions on bits
 so they are tested without the interpreter.
 
-A host trap records `TrapInfo{ function = current frame func, offset = call
-instr offset }` and propagates. A host that leaves any declared result slot
-unwritten (`!Call.complete()`, below) is `HostTrap` with the same trap info. A host `requestExit` sets the root's
-`exit_code`; the interpreter stops at the next loop check (unwinding all frames
-is done by `Instance.abort()` after `run`), and `Instance.callFunc` returns
-`error.Exit`. A trap in the start function during spawn propagates its
-`trap_info.function` and `trap_info.offset` into `Diagnostics`.
+A nested host trap records the current frame's instance ID, function, and call
+instruction offset. A direct host trap records the resolved import's instance
+ID, function, and declaration offset. A host that leaves any declared result
+slot unwritten (`!Call.complete()`, below) is `HostTrap` with the same trap
+info. A host `requestExit` sets the root's `exit_code`; the interpreter stops
+at the next loop check (unwinding all frames is done by `Instance.abort()`
+after `run`), and `Instance.callFunc` returns `error.Exit`. A trap in the
+start function during spawn propagates all `trap_info` fields into
+`Diagnostics`.
 
 ## Memory, Table, Global
 

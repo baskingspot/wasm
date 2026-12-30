@@ -200,8 +200,8 @@ the full contract.
 - `std.Io` convenience ships in v1 as `Capabilities.initIo` and
   `Capabilities.bindIo`.
 - Name section: the function-name subsection is parsed at compile and exposed
-  through `Module.functionName`; trap info stays function index and byte
-  offset.
+  through `Module.functionName`. Trap info adds the owning instance ID to the
+  function index and byte offset.
 - Conformance: the official testsuite is vendored at `test/testsuite/`;
   recorded skips are in [wast-skip.txt](wast-skip.txt), and the scope summary
   is in [wast-scope.md](wast-scope.md). Run `just wast`.

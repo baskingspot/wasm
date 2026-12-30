@@ -242,6 +242,7 @@ pub fn decode(gpa: Allocator, bytes: []const u8, diag: ?*Diagnostics) DecodeErro
     var cur: Cursor = .{ .bytes = bytes, .pos = 0, .end = @intCast(bytes.len) };
     return decodeModule(gpa, &cur) catch |err| {
         if (diag) |d| {
+            d.instance = null;
             d.offset = cur.pos;
             d.function = null;
             d.detail = @errorName(err);
@@ -1490,7 +1491,7 @@ test "custom sections are skipped and may appear anywhere" {
 }
 
 test "diagnostics record the failing offset and error name" {
-    var diag: Diagnostics = .{ .offset = 7, .function = 3, .detail = null };
+    var diag: Diagnostics = .{ .instance = null, .offset = 7, .function = 3, .detail = null };
     const bytes = header ++ "\x01\x02\x00\x00";
     try testing.expectError(error.TrailingBytes, decode(testing.allocator, bytes, &diag));
     try testing.expectEqual(@as(u32, 11), diag.offset);
