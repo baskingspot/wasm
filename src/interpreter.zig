@@ -93,7 +93,10 @@ fn execute(inst: *Instance, frame: *Frame, vfn: *const ValidatedFn, instr: *cons
         .local_set => inst.values[frame.base + instr.imm.idx] = pop(inst),
         .local_tee => inst.values[frame.base + instr.imm.idx] = inst.values[inst.sp - 1],
         .ref_null => push(inst, 0),
-        .ref_func => push(inst, owner.funcRefHandle(instr.imm.idx) orelse unreachable),
+        .ref_func => {
+            const ref = owner.funcRef(instr.imm.idx) orelse unreachable;
+            push(inst, Funcref.toHandle(ref));
+        },
         .ref_is_null => push(inst, @intFromBool(pop(inst) == 0)),
         .global_get => push(inst, owner.globals[instr.imm.idx].getSlot()),
         .global_set => owner.globals[instr.imm.idx].setSlot(pop(inst)),
@@ -175,20 +178,9 @@ fn callIndirect(inst: *Instance, frame: *Frame, imm: @FieldType(Imm, "call_indir
     if (table_index >= caller.tables.len) return error.UndefinedElement;
     const table = caller.tables[table_index];
     const element = popI32(inst);
-    const handle = table.get(element) catch return error.UndefinedElement;
-    if (Funcref.isNull(handle)) return error.UninitializedElement;
-
-    var owner: *Core = caller;
-    var func_index: u32 = undefined;
-    if (Funcref.obj(handle)) |object| {
-        owner = @ptrCast(@alignCast(object.instance));
-        func_index = object.func_index;
-    } else {
-        func_index = Funcref.index(handle) orelse return error.UninitializedElement;
-    }
-    if (func_index >= owner.funcs.len) return error.IndirectCallTypeMismatch;
-
-    const resolved = owner.resolveFunc(func_index) orelse
+    const entry = table.get(element) catch return error.UndefinedElement;
+    const ref = entry orelse return error.UninitializedElement;
+    const resolved = Core.of(ref).resolveFunc(ref.func_index) orelse
         return error.IndirectCallTypeMismatch;
     const declared = caller.module.raw.types[imm.type_index];
     const actual = switch (resolved) {
@@ -207,24 +199,24 @@ fn tableOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
         .table_get => {
             const table = owner.tables[tableIndexOf(instr.imm)];
             const index = popI32(inst);
-            const slot = table.get(index) catch return error.TableOutOfBounds;
-            push(inst, slot);
+            const ref = table.get(index) catch return error.TableOutOfBounds;
+            push(inst, Funcref.toHandle(ref));
         },
         .table_set => {
             const table = owner.tables[tableIndexOf(instr.imm)];
-            const slot = pop(inst);
+            const ref = Funcref.fromHandle(pop(inst));
             const index = popI32(inst);
-            table.set(index, slot) catch return error.TableOutOfBounds;
+            table.set(index, ref) catch return error.TableOutOfBounds;
         },
         .table_size => push(inst, owner.tables[tableIndexOf(instr.imm)].size()),
         .table_grow => {
             const table = owner.tables[tableIndexOf(instr.imm)];
             const delta = popI32(inst);
-            const init = pop(inst);
+            const init = Funcref.fromHandle(pop(inst));
             const cap: u64 = @min(table.max_elements, owner.limits.max_table_elements);
             const next: u64 = @as(u64, table.size()) + delta;
             const previous: i32 = if (next > cap) -1 else table.grow(delta);
-            if (previous >= 0 and init != 0) {
+            if (previous >= 0 and init != null) {
                 // `Table.grow` fills new entries with null; wasm fills them
                 // with the init operand instead.
                 const start: u32 = @intCast(previous);
@@ -235,9 +227,9 @@ fn tableOp(inst: *Instance, frame: *Frame, instr: *const Instr) Trap!void {
         .table_fill => {
             const table = owner.tables[tableIndexOf(instr.imm)];
             const length = popI32(inst);
-            const slot = pop(inst);
+            const ref = Funcref.fromHandle(pop(inst));
             const dest = popI32(inst);
-            table.fill(dest, slot, length) catch return error.TableOutOfBounds;
+            table.fill(dest, ref, length) catch return error.TableOutOfBounds;
         },
         .elem_drop => owner.elem_dropped[tableIndexOf(instr.imm)] = true,
         .table_init => try tableInit(inst, frame, instr.imm),
@@ -264,7 +256,7 @@ fn tableInit(inst: *Instance, frame: *Frame, imm: Imm) Trap!void {
     for (0..length) |i| {
         const expr = exprs[base + i];
         const offset = dest + @as(u32, @intCast(i));
-        table.set(offset, owner.elemSlot(expr)) catch return error.TableOutOfBounds;
+        table.set(offset, owner.elemRef(expr)) catch return error.TableOutOfBounds;
     }
 }
 
@@ -1385,12 +1377,9 @@ test "table get, set, grow, fill, init, copy and drop" {
     const result = try inst.call("probe", .{});
     try testing.expectEqual(@as(i32, 6), result.single().i32);
     try testing.expectEqual(@as(u32, 4), inst.tables[0].size());
-    // Entries hold owned handles: non-zero, and resolving to function 0.
-    const handle = try inst.tables[0].get(0);
-    try testing.expect(handle != 0);
-    try testing.expect(Funcref.obj(handle) != null);
-    try testing.expectEqual(@as(?u32, 0), Funcref.index(handle));
-    try testing.expectEqual(handle, try inst.tables[0].get(3));
+    try testing.expect(inst.funcRef(0) != null);
+    try testing.expectEqual(inst.funcRef(0), try inst.tables[0].get(0));
+    try testing.expectEqual(inst.funcRef(0), try inst.tables[0].get(3));
 }
 
 test "host call passes arguments, writes results and can request exit" {

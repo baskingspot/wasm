@@ -66,19 +66,25 @@ pub fn build(b: *std.Build) void {
     // The WAST runner reads the spec files from the repository root and takes
     // paths as passthrough arguments.
     const wast_step = b.step("wast", "Run the WebAssembly spec testsuite through the WAST runner");
-    const wast_exe = b.addExecutable(.{
-        .name = "wast",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("test/wast/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "wasm", .module = mod }},
-        }),
+    const wast_mod = b.createModule(.{
+        .root_source_file = b.path("test/wast/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "wasm", .module = mod }},
     });
+    const wast_exe = b.addExecutable(.{ .name = "wast", .root_module = wast_mod });
     const run_wast = b.addRunArtifact(wast_exe);
     run_wast.setCwd(b.path("."));
     run_wast.addPassthruArgs();
     wast_step.dependOn(&run_wast.step);
+
+    // The runner decides what counts as a pass, so its own tests run with the
+    // unit tests.
+    const wast_tests = b.addTest(.{ .root_module = wast_mod, .test_runner = test_runner });
+    const run_wast_tests = b.addRunArtifact(wast_tests);
+    run_wast_tests.addArg("--allow-empty-filter");
+    run_wast_tests.addPassthruArgs();
+    test_step.dependOn(&run_wast_tests.step);
 
     // The acceptance build cross-compiles Zig guests to wasm32-wasi and
     // wasm32-freestanding, builds the same WASI programs natively, and runs the

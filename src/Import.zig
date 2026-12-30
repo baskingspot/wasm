@@ -4,26 +4,19 @@ const std = @import("std");
 const testing = std.testing;
 
 const Call = @import("Call.zig").Call;
+const Funcref = @import("Funcref.zig");
 const Global = @import("Global.zig").Global;
 const Memory = @import("Memory.zig").Memory;
 const Table = @import("Table.zig").Table;
 const Trap = @import("trap.zig").Trap;
 const values = @import("Value.zig");
 const Diagnostics = values.Diagnostics;
+const FuncRef = values.FuncRef;
 const Limits = values.Limits;
 
 pub const HostFn = *const fn (call: *Call) Trap!void;
 
 pub const Imports = []const Import;
-
-/// Binding for a wasm function exported by another live instance. `target`
-/// points at that instance's stable `Instance.Core`; the importer resolves the
-/// function when linking and calls it by pushing frames on the shared stack,
-/// so cross-instance calls never re-enter `Instance.callFunc`.
-pub const WasmFunc = struct {
-    target: *anyopaque,
-    func_index: u32,
-};
 
 pub const Import = @This();
 
@@ -31,7 +24,9 @@ module: []const u8,
 name: []const u8,
 func: ?HostFn = null,
 context: ?*anyopaque = null,
-wasm_func: ?WasmFunc = null,
+/// Function of another live instance, from `Instance.exportFunc`. Calls push
+/// frames on the caller's stack, so they never re-enter `Instance.callRef`.
+wasm_func: ?FuncRef = null,
 global: ?*Global = null,
 memory: ?*Memory = null,
 table: ?*Table = null,
@@ -87,14 +82,10 @@ test "import binding count reflects non-null bindings" {
     const table_import: Import = .{ .module = "env", .name = "tbl", .table = &table };
     try testing.expectEqual(@as(u8, 1), table_import.bindingCount());
 
-    const wasm_import: Import = .{
-        .module = "env",
-        .name = "wasm",
-        .wasm_func = .{ .target = &memory, .func_index = 3 },
-    };
+    const ops: Funcref.Ops = .{ .retain = &ignoreRef, .release = &ignoreRef };
+    const object: Funcref.Obj = .{ .instance = &memory, .func_index = 3, .ops = &ops };
+    const wasm_import: Import = .{ .module = "env", .name = "wasm", .wasm_func = &object };
     try testing.expectEqual(@as(u8, 1), wasm_import.bindingCount());
-    try testing.expectEqual(@as(u32, 3), wasm_import.wasm_func.?.func_index);
-    try testing.expectEqual(@as(*anyopaque, &memory), wasm_import.wasm_func.?.target);
 
     const both: Import = .{
         .module = "env",
@@ -108,10 +99,12 @@ test "import binding count reflects non-null bindings" {
         .module = "env",
         .name = "dup",
         .func = &hostLog,
-        .wasm_func = .{ .target = &memory, .func_index = 0 },
+        .wasm_func = &object,
     };
     try testing.expectEqual(@as(u8, 2), func_and_wasm.bindingCount());
 }
+
+fn ignoreRef(_: *anyopaque, _: bool) void {}
 
 fn hostLog(call: *Call) Trap!void {
     _ = call;

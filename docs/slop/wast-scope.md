@@ -25,6 +25,28 @@ Out of scope: SIMD (`simd128`, `relaxed-simd`), threads/atomics/shared memory, G
 
 Line-level entries name the top-level form (`module`, `register`, `invoke`, or `assert_*`) by its 1-based starting line. When a module definition needs a skip, every following action/assertion that depends on the current module is also listed (as a cascaded dependency), as are registrations of skipped modules and modules importing a skipped registered module. That makes the list directly usable with exact-line matching.
 
+## Scripts outside the vendored suite
+
+The vendored suite follows the 3.0 specification. Some of its core scripts put
+externref, a second table, or an exception tag in the first module, and the
+dependent assertions are skipped with it. These scripts put the core cases back.
+The counts in the sections below cover `test/testsuite/` only.
+
+| Script                                  | Replaces                                                                 |
+| --------------------------------------- | ------------------------------------------------------------------------ |
+| `test/spec/wg-1.0/br_table.wast`        | The return assertions of `br_table.wast`, all skipped                    |
+| `test/spec/wg-1.0/select.wast`          | The return and trap assertions of `select.wast`, all skipped             |
+| `test/spec/wg-1.0/globals.wast`         | The return and trap assertions of `global.wast`, all skipped             |
+| `test/spec/wg-1.0/imports.wast`         | The cases of `imports.wast` that import from its first module            |
+| `test/spec/wg-2.0/memory_grow.wast`     | `memory_grow.wast`, skipped as multi-memory                              |
+| `test/wast/fixtures/funcref_table.wast` | Funcref cases for `table_{fill,get,set,size}.wast`, skipped as externref |
+
+`wg-1.0/imports.wast` has 19 line-level skips: 16 quote cases, and three
+`assert_invalid` cases for the single-table rule that core 2.0 lifted. This
+runtime rejects those modules too, but as an unsupported feature, so passing them
+would claim conformance to a rule that no longer exists. The `wg-2.0` version is
+not used because its first module has two tables.
+
 ## Out-of-scope categories (file-level skips)
 
 | Category                 | Files | What it covers                                                                                                                                                                                                                                        |

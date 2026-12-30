@@ -2,8 +2,14 @@
 //!
 //! Reads `.wast` files (or directories of them), drives each script command
 //! against the `wasm` library through `runner.zig`, and reports per-file
-//! pass/fail/skip counts. With no path arguments it runs the whole vendored
-//! testsuite under `test/testsuite/`.
+//! pass/fail/skip counts. With no path arguments it runs the vendored testsuite
+//! under `test/testsuite/`, the older spec scripts under `test/spec/`, and this
+//! repository's own scripts under `test/wast/fixtures/`.
+//!
+//! A run also fails when it checks something other than what is recorded: a
+//! script whose counts differ from `test/wast/expected.txt`, a recorded script
+//! that did not run, a skip-list entry that skipped nothing, or a selection that
+//! ran no script at all.
 //!
 //! Usage: `zig build wast -- [--filter=SUBSTR] [--verbose] [paths...]`
 //! A single leading `--` is ignored so `just wast -- -- path` style
@@ -13,12 +19,16 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const Baseline = @import("Baseline.zig");
 const runner = @import("runner.zig");
+const script = @import("script.zig");
+const sexpr = @import("sexpr.zig");
 
-const default_dir = "test/testsuite";
+const default_dirs = [_][]const u8{ "test/testsuite", "test/spec", "test/wast/fixtures" };
 const skip_list_path = "docs/slop/wast-skip.txt";
+const baseline_path = "test/wast/expected.txt";
 const max_failures_per_file: usize = 20;
-const max_skip_list_bytes = 16 * 1024 * 1024;
+const max_list_bytes = 16 * 1024 * 1024;
 
 const Options = struct {
     paths: std.ArrayList([]const u8) = .empty,
@@ -55,8 +65,8 @@ fn printUsage() void {
     std.debug.print(
         "usage: wast [--filter=SUBSTR] [--verbose] [paths...]\n" ++
             "  paths are .wast files or directories searched for *.wast;\n" ++
-            "  with no paths, runs {s} recursively\n",
-        .{default_dir},
+            "  with no paths, runs the vendored and local spec scripts\n",
+        .{},
     );
 }
 
@@ -98,27 +108,58 @@ fn pathLessThan(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Loads `docs/slop/wast-skip.txt`. The returned `SkipEntry` slices borrow the
-/// contents of `text_out`, which the caller owns and must keep alive for as
-/// long as the entries are used. A missing skip list yields no entries.
-fn loadSkipList(
-    gpa: Allocator,
-    io: Io,
-    text_out: *?[]u8,
-) ![]runner.SkipEntry {
-    const text = Io.Dir.cwd().readFileAlloc(
-        io,
-        skip_list_path,
-        gpa,
-        .limited(max_skip_list_bytes),
-    ) catch |err| switch (err) {
-        error.FileNotFound => return &.{},
-        else => return err,
-    };
-    errdefer gpa.free(text);
-    const entries = try runner.parseSkipList(gpa, text);
-    text_out.* = text;
-    return entries;
+fn readList(gpa: Allocator, io: Io, path: []const u8) ![]u8 {
+    return Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(max_list_bytes));
+}
+
+/// Compares a finished script with its recorded counts. Returns false, after
+/// printing the line that `expected.txt` would need, when they differ.
+fn checkCounts(
+    out: *Io.Writer,
+    baseline: *Baseline,
+    path: []const u8,
+    outcome: runner.FileOutcome,
+    require_record: bool,
+) !bool {
+    const counts: Baseline.Counts = .{ .passed = outcome.passed, .skipped = outcome.skipped };
+    switch (baseline.check(path, counts)) {
+        .match => return true,
+        .mismatch => |want| try out.print(
+            "  {s}: expected {d} passed, {d} skipped\n",
+            .{ path, want.passed, want.skipped },
+        ),
+        .unrecorded => {
+            if (!require_record) return true;
+            try out.print("  {s}: not recorded\n", .{path});
+        },
+    }
+    try out.print("  {s} line for this run: {s}\t{d}\t{d}\n", .{
+        baseline_path, path, counts.passed, counts.skipped,
+    });
+    return false;
+}
+
+/// After a run over every script: reports recorded scripts that did not run and
+/// skip entries that skipped nothing. Returns the number of problems.
+fn checkCoverage(
+    out: *Io.Writer,
+    baseline: *const Baseline,
+    skips: []const runner.SkipEntry,
+) !usize {
+    var problems: usize = 0;
+    var from: usize = 0;
+    while (baseline.nextUnseen(&from)) |path| {
+        try out.print("FAIL {s}: recorded in {s} but did not run\n", .{ path, baseline_path });
+        problems += 1;
+    }
+    for (skips) |entry| {
+        if (entry.used) continue;
+        try out.print("FAIL {s}: unused entry {s}", .{ skip_list_path, entry.path });
+        if (entry.line) |line| try out.print(":{d}", .{line});
+        try out.writeByte('\n');
+        problems += 1;
+    }
+    return problems;
 }
 
 pub fn main(init: std.process.Init) !u8 {
@@ -132,9 +173,9 @@ pub fn main(init: std.process.Init) !u8 {
         std.debug.print("wast: {s}\n", .{@errorName(err)});
         return 2;
     };
-    if (options.paths.items.len == 0) {
-        try options.paths.append(arena, default_dir);
-    }
+    const default_paths = options.paths.items.len == 0;
+    if (default_paths) try options.paths.appendSlice(arena, &default_dirs);
+    const full_run = default_paths and options.filter == null;
 
     var files: std.ArrayList([]const u8) = .empty;
     defer {
@@ -154,13 +195,19 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     }
 
-    var skip_text: ?[]u8 = null;
-    defer if (skip_text) |text| gpa.free(text);
-    const skips = loadSkipList(gpa, io, &skip_text) catch |err| {
+    const skip_text = readList(arena, io, skip_list_path) catch |err| {
         std.debug.print("wast: cannot read {s}: {s}\n", .{ skip_list_path, @errorName(err) });
         return 2;
     };
-    defer if (skips.len > 0) gpa.free(skips);
+    const skips = try runner.parseSkipList(arena, skip_text);
+    const baseline_text = readList(arena, io, baseline_path) catch |err| {
+        std.debug.print("wast: cannot read {s}: {s}\n", .{ baseline_path, @errorName(err) });
+        return 2;
+    };
+    var baseline = Baseline.parse(arena, baseline_text) catch |err| {
+        std.debug.print("wast: cannot parse {s}: {s}\n", .{ baseline_path, @errorName(err) });
+        return 2;
+    };
 
     var assembler: runner.Assembler = try .init(gpa, io, init.environ_map);
     defer assembler.deinit();
@@ -175,6 +222,7 @@ pub fn main(init: std.process.Init) !u8 {
     var files_run: usize = 0;
     var files_failed: usize = 0;
     var files_skipped: usize = 0;
+    var problems: usize = 0;
 
     for (files.items) |path| {
         const rel = runner.skipRelativePath(path);
@@ -229,7 +277,22 @@ pub fn main(init: std.process.Init) !u8 {
         total_passed += outcome.passed;
         total_failed += outcome.failed;
         total_skipped += outcome.skipped;
-        if (outcome.failed > 0) files_failed += 1;
+        if (outcome.failed > 0) {
+            // The failures already explain why the counts are off.
+            files_failed += 1;
+        } else if (!try checkCounts(out, &baseline, rel, outcome, default_paths)) {
+            problems += 1;
+        }
+    }
+
+    // A failed script can stop before its skips, so coverage means something only
+    // when every script passed.
+    if (full_run and files_failed == 0) problems += try checkCoverage(out, &baseline, skips);
+    if (files_run == 0) {
+        try out.print("FAIL no script ran: {d} matched, and every match is skipped\n", .{
+            files_skipped,
+        });
+        problems += 1;
     }
 
     try out.print(
@@ -244,12 +307,54 @@ pub fn main(init: std.process.Init) !u8 {
             files_skipped,
         },
     );
+    if (problems > 0) try out.print("{d} coverage problem(s)\n", .{problems});
     try stdout_file.flush();
 
-    return if (total_failed > 0) 1 else 0;
+    return if (total_failed > 0 or problems > 0) 1 else 0;
 }
 
 const testing = std.testing;
+
+test {
+    _ = Baseline;
+    _ = runner;
+    _ = script;
+    _ = sexpr;
+}
+
+test "checkCounts fails on drift, and on unrecorded scripts of the default run" {
+    const gpa = testing.allocator;
+    var baseline: Baseline = try .parse(gpa, "a.wast\t3\t1\n");
+    defer baseline.deinit(gpa);
+    var buffer: [512]u8 = undefined;
+    var out: Io.Writer = .fixed(&buffer);
+
+    const same: runner.FileOutcome = .{ .passed = 3, .skipped = 1 };
+    const fewer: runner.FileOutcome = .{ .passed = 2, .skipped = 2 };
+    try testing.expect(try checkCounts(&out, &baseline, "a.wast", same, true));
+    try testing.expectEqual(@as(usize, 0), out.buffered().len);
+    try testing.expect(!try checkCounts(&out, &baseline, "a.wast", fewer, true));
+    try testing.expect(std.mem.find(u8, out.buffered(), "a.wast\t2\t2\n") != null);
+    try testing.expect(!try checkCounts(&out, &baseline, "b.wast", same, true));
+    try testing.expect(try checkCounts(&out, &baseline, "b.wast", same, false));
+}
+
+test "checkCoverage counts scripts that did not run and unused skips" {
+    const gpa = testing.allocator;
+    var baseline: Baseline = try .parse(gpa, "a.wast\t1\t0\nb.wast\t1\t0\n");
+    defer baseline.deinit(gpa);
+    _ = baseline.check("a.wast", .{ .passed = 1, .skipped = 0 });
+    var buffer: [512]u8 = undefined;
+    var out: Io.Writer = .fixed(&buffer);
+
+    const skips = [_]runner.SkipEntry{
+        .{ .path = "a.wast", .line = 4 },
+        .{ .path = "c.wast", .used = true },
+    };
+    try testing.expectEqual(@as(usize, 2), try checkCoverage(&out, &baseline, &skips));
+    try testing.expect(std.mem.find(u8, out.buffered(), "b.wast") != null);
+    try testing.expect(std.mem.find(u8, out.buffered(), "a.wast:4") != null);
+}
 
 test "parseArgs skips one leading separator and keeps flags and paths" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

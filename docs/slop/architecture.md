@@ -25,14 +25,12 @@ live in [wast-scope.md](wast-scope.md).
   cross-instance callee spends its own owner's fuel, and the callee's owner
   limits (`max_call_depth`, `max_values`) are checked as well as the root
   stack's capacity.
-- Funcref values: the host boundary uses `FuncRef = u32` (an instance function
-  index); inside the runtime a table/global/stack slot holds a 64-bit
-  `Funcref.Handle` from `src/Funcref.zig`. Zero is `null`; owned handles are
-  aligned pointers to `Funcref.Obj{ instance, func_index, ops }` blocks in the
-  owning instance's `Core.funcrefs`; relative handles (`(index << 1) | 1`)
-  carry a function index in the reading instance's space at host/global
-  boundaries. A `Core` is reference counted; tables, globals, and imported
-  providers retain its Core via `Funcref.retain`/`release` (and explicit
+- Funcref values: `FuncRef` is `*const Funcref.Obj`, on the host and in the
+  runtime. The `Obj{ instance, func_index, ops }` lives in the owning
+  instance's `Core.funcrefs`, so a reference names one function of one instance
+  wherever it travels. A table, global, or stack slot holds it as a 64-bit
+  `Funcref.Handle`, with zero for `null`. A `Core` is reference counted;
+  tables, globals, and imported providers retain its Core via `Funcref.retain`/`release` (and explicit
   `retainImportCore`), with an `external` flag separating roots (instances and
   host-owned tables/globals) from internal edges, and self-owned handles skip
   the reference to avoid cycles. Unreachable internal Core cycles are
@@ -42,8 +40,7 @@ live in [wast-scope.md](wast-scope.md).
   bits. Deterministic across hosts.
 - Host imports: untyped `HostFn(*Call) Trap!void` + runtime signature from the
   module's import type; no per-import comptime shims. A wasm-to-wasm function
-  import uses `Import.wasm_func: ?WasmFunc{ target: *anyopaque, func_index }`
-  pointing at the provider instance's stable `Core`, so the call runs directly
+  import uses `Import.wasm_func: ?FuncRef`, usually from `Instance.exportFunc`, so the call runs directly
   on the shared stack instead of through an `Instance.callFunc` re-entry.
 - Fuel: one unit per instruction, charged on the executing frame's owning
   `Core.fuel_remaining`; the synthetic measurement in `bench/fuel.zig` (method
@@ -75,7 +72,7 @@ src/Memory.zig, Table.zig, Global.zig      -> store objects and funcref handles
 src/interpreter.zig, numeric.zig           -> executes frames on *Instance
 src/Instance.zig, Module.zig, root.zig     -> public surface
 src/wasi/{root,abi,Capabilities,Fd,Preview1}.zig -> wasm-wasi module
-test/wast/{main,runner,script,sexpr}.zig, test/acceptance/*, test/fuzz/*,
+test/wast/{main,runner,Baseline,script,sexpr}.zig, test/acceptance/*, test/fuzz/*,
 bench/{bench,fuel}.zig, bench/fixtures/*,
 examples/{run,demo,plugin,escape}.zig          -> developer only
 ```
@@ -99,7 +96,7 @@ foreign owned handles through `Ops` instead of importing `Instance`.
 ```zig
 pub const Valtype = enum(u8) { i32, i64, f32, f64, funcref }; // 0x7F..0x70
 pub const FuncType = struct { params: []const Valtype, results: []const Valtype };
-pub const FuncRef = u32; // index in the instance function index space
+pub const FuncRef = *const Funcref.Obj; // one function of one instance; compare with ==
 
 pub const Value = union(enum) {
     i32: i32, i64: i64, f32: f32, f64: f64, funcref: ?FuncRef,
@@ -138,6 +135,9 @@ Instance.deinit(self: *Instance) void
 Instance.call(self: *Instance, name: []const u8, args: anytype) CallError!Results
 Instance.callValues(self: *Instance, name: []const u8, args: []const Value) CallError!Results
 Instance.callFunc(self: *Instance, func_index: u32, args: []const Value) CallError!Results
+Instance.callRef(self: *Instance, ref: FuncRef, args: []const Value) CallError!Results
+Instance.funcRef(self: *const Instance, index: u32) ?FuncRef
+Instance.exportFunc(self: *Instance, name: []const u8) ?FuncRef
 Instance.funcIndex(self: *Instance, name: []const u8) ?u32
 Instance.exportMemory(self: *Instance, name: []const u8) ?*Memory
 Instance.exportGlobal(self: *Instance, name: []const u8) ?*Global
@@ -148,17 +148,14 @@ Instance.trap(self: *const Instance) TrapInfo
 Instance.fuel(self: *const Instance) u64
 ```
 
-`Value.funcref` carries `?FuncRef`; `null` is `ref.null func`. The host-facing
-`FuncRef` is a `u32` function index in the instance that produced or consumes
-the value. `Value.encode`/`Valtype.decode` convert at boundaries using relative
-handles (`Funcref.relative`: `(index << 1) | 1`), so a value crossing a host
-call or global boundary does not name another instance's memory. Inside the
-runtime, `Instance.valueToSlot`/`slotToValue` and `Core.funcRefHandle` turn a
-`FuncRef` into an owned handle into the owning `Core.funcrefs` slice, and
-`Funcref.index` / `Funcref.obj` / `Funcref.owner` decode either form back.
+`Value.funcref` carries `?FuncRef`; `null` is `ref.null func`. `Value.encode`
+and `Valtype.decode` keep the pointer, so the owner survives results,
+arguments, globals, tables, and host callbacks. For an imported wasm function,
+`Core.funcRef` returns the provider's `Obj`, so one function has one identity
+in every instance. A host function gets one identity per import binding.
 `Funcref.retain(handle, external)` / `Funcref.release(handle, external)` are
-no-ops for null and relative handles and call the owning `Obj.ops` hooks for
-owned handles; `external` must match between the retain and release and marks
+no-ops for null and call the owning `Obj.ops` hooks
+otherwise; `external` must match between the retain and release and marks
 whether the holder is outside the Core graph (instance or host-owned
 table/global) or a Core-owned internal edge. Externref is rejected by the
 validator.
@@ -167,7 +164,7 @@ validator.
 Comptime conversion: `Value` as-is, `comptime_int` -> `.i32` (compile error if
 out of i32 range; write `@as(i64, x)` for i64), `comptime_float` -> `.f64`,
 typed `i32/i64/f32/f64` -> matching tag, `FuncRef`/`?FuncRef` -> `.funcref`
-(unsigned 32-bit ints convert to `.funcref`). It then routes to `callValues`.
+(unsigned ints are a compile error). It then routes to `callValues`.
 Argument count/type mismatches return `ArgumentCountMismatch`/
 `ArgumentTypeMismatch`; functions with >`max_results` results return
 `TooManyResults`.
@@ -177,7 +174,8 @@ Argument count/type mismatches return `ArgumentCountMismatch`/
 `CompileError = DecodeError || ValidateError || error{ OutOfMemory }`.
 `SpawnError = LinkError || Trap || error{ OutOfMemory }`.
 `CallError = Trap || error{ UnknownExport, ExportNotFunction,
-ArgumentCountMismatch, ArgumentTypeMismatch, TooManyResults, Exit }`.
+ArgumentCountMismatch, ArgumentTypeMismatch, TooManyResults, ReentrantCall,
+Exit }`.
 
 - `DecodeError`: `UnexpectedEnd, BadMagic, BadVersion, ComponentUnsupported,
   BadSectionOrder, DuplicateSection, SectionTooLarge, BadLeb128, BadValtype,
@@ -401,10 +399,9 @@ pub const Core = struct {
     pub fn releaseRef(self: *Core) void;     // internal release; destroy at refs == 0
     pub fn releaseExternal(self: *Core) void; // root release; may run cycle collection
     pub fn resolveFunc(self: *Core, index: u32) ?Resolved;
-    pub fn funcRefHandle(self: *Core, index: u32) ?u64;
-    pub fn valueToSlot(self: *Core, value: Value) error{TypeMismatch}!u64;
-    pub fn slotToValue(self: *const Core, valtype: Valtype, slot: u64) Value;
-    pub fn elemSlot(self: *Core, expr: ElemExpr) u64;
+    pub fn of(ref: FuncRef) *Core;
+    pub fn funcRef(self: *Core, index: u32) ?FuncRef;
+    pub fn elemRef(self: *Core, expr: ElemExpr) ?FuncRef;
     // destroy() (private) frees defined resources, retained imports, arrays,
     // funcrefs, releases the Module, unregisters from live_cores, then self
 };
@@ -539,9 +536,10 @@ There is no Zombie object, retained-table scan, or `Table.retain` hook.
 Core reference. The caller can deinit its Module immediately after successful
 or failed spawn. Neither path allocates or depends on caller Module storage.
 
-Call convention (shared stack): `Instance.callFunc` validates args against the
-declared `FuncType` in `validated.func_types`, encodes them into slots via
-`valueToSlot` (funcref -> owned handle), and pushes them at `values[0..argc)`
+Call convention (shared stack): `Instance.callFunc` looks up the `FuncRef` and
+calls `Instance.callRef`. `callRef` resolves the function through its owning
+Core, validates args against that `FuncType`, encodes them with `Value.encode`,
+and pushes them at `values[0..argc)`
 (asserts the stack is empty at entry). A wasm callee is entered via
 `pushResolvedWasmFrame`: `base = sp - param_count`, traps
 `CallDepthExhausted` if `fp >= frames.len` or `fp >= owner.limits.max_call_depth`,
@@ -555,7 +553,7 @@ cross-instance callee's own `Limits` are enforced on top of that capacity.
 Host callees run via `invokeTopLevelHost` / `invokeHostIn` (below). Return
 copies the top `result_count` slots down to `frame.base`, pops the frame, sets
 `sp = base + result_count`; at `fp == 0` the root collects
-`values[0..result_count]` into `Results` via `slotToValue`. The returning
+`values[0..result_count]` into `Results` via `Valtype.decode`. The returning
 Instance retains funcref result owners until its next call or deinit. After
 any call or trap `abort()` resets `fp` and `sp` to zero. Branch execution uses
 `Target`:
@@ -566,15 +564,13 @@ results back at the argument base.
 
 `call_indirect` (in the interpreter) reads the table index, pops the i32
 element, traps `UndefinedElement` if out of bounds, `UninitializedElement` for
-handle 0, then decodes the handle: an owned handle yields the owner `Core` from
-`Obj.instance` and `Obj.func_index`; a relative handle resolves as a function
-index in the caller's core. It resolves through `resolveFunc`, checks
+null, then takes the owner `Core` from `Obj.instance` and the index from
+`Obj.func_index`. It resolves through `resolveFunc`, checks
 `actual.eql(caller.module.raw.types[type_index])` and traps
 `IndirectCallTypeMismatch` on mismatch, then `enterCallResolved` runs the
 function (a wasm frame is owned by the table entry's instance, not the
 caller). This is what lets a table be shared between instances. The caller's
-table read is a raw `Table.get`, so the entry's handle was already retained
-by the table itself.
+`Table.get` returns a borrowed `FuncRef`; the table holds the reference count.
 
 Slot encoding: `u64` untyped, types statically known from validation. i32/f32
 live in the low 32 bits zero-extended; i64/f64 full width; funcref slots hold
@@ -686,14 +682,14 @@ additionally caps `memory.grow` by the owning instance's `Limits.max_pages`
 and the 2.0 maximum (see runtime growth caps).
 
 `Table.entries` are `[]u64` `Funcref` handles: zero is null, non-zero entries
-are owned or relative handles (a shared table normally holds owned handles, so
-any instance can `call_indirect` through it). `max_elements` is the operational
-growth cap. `declared_max` preserves the declared import maximum independently.
-`owner` is the creating `Core`
+name their owning instance, so any instance can `call_indirect` through a shared
+table. `get`, `set`, and `fill` take and return `?FuncRef`. `max_elements` is the
+operational growth cap. `declared_max` preserves the declared import maximum
+independently. `owner` is the creating `Core`
 for instance-defined tables, is preserved when a table is imported, and is
-null for host-created tables. `tracks(handle)` is true when `handle` is an
-owned handle (relative/null handles never track) whose owning Core differs
-from `self.owner`, or whenever `owner` is null; only tracked handles are
+null for host-created tables. `tracks(handle)` is true for a non-null
+handle whose owning Core differs from `self.owner`, or for any non-null handle
+when `owner` is null; only tracked handles are
 retained/released, so a table never retains its own Core (no cycle). The
 `external` flag passed to `Funcref.retain`/`release` is `self.owner == null`:
 host-owned tables count as external roots, Core-owned tables retain internal
@@ -709,12 +705,12 @@ edges. Every mutation keeps the reference count exact:
   identical ranges are safe.
 - `grow`: extends `entries` with nulls (no references); `deinit` releases every
   tracked handle still stored.
-- `get` returns the raw handle without touching references; the caller (e.g.
+- `get` returns the `FuncRef` without touching references; the caller (e.g.
   `table.get`, `call_indirect`) reads within a live table.
 
 `Global` stores one raw `u64` slot and has the same `owner`/tracking rules:
 `init(valtype, mutability, value)` creates a host global (`owner = null`)
-encoding `value`; `initSlot(valtype, mutability, owner, slot)` creates a global
+encoding `value` and retains a funcref in it; `initSlot(valtype, mutability, owner, slot)` creates a global
 with a known owner and raw slot, retaining a foreign owned handle in that slot
 (defined globals use this with their Core as owner). Its `external` flag is
 `self.owner == null` (host globals are roots; defined globals are internal
@@ -724,23 +720,21 @@ handle and invalidates the global (host globals must call it; Core.destroy
 calls it for defined globals).
 The interpreter uses `getSlot`/`setSlot` without decoding, which preserves
 owned funcref handles across `global.get`/`global.set` and lets an element
-segment copy a global's handle via `Core.elemSlot`. The host boundary uses
-`getValue`/`setValue`: funcref values encode/decode as relative handles (never
-owned ones), so a funcref set by the host is resolved against whichever
-instance reads it and needs no reference. `setValue` rejects `ImmutableGlobal`
+segment copy a global's handle via `Core.elemRef`. The host uses
+`getValue`/`setValue`, which carry the same `FuncRef`: `getValue` returns it
+borrowed, and `setValue` goes through `setSlot`. `setValue` rejects `ImmutableGlobal`
 and `TypeMismatch`; `init` asserts the initial value's valtype matches.
 `memory.init`/`table.init` respect dropped flags; `data.drop`/`elem.drop` set
 them; passive segment bytes come from `Module` raw data, element entries from
-`ValidatedModule`/`Core.elemSlot`.
+`ValidatedModule`/`Core.elemRef`.
 
 ## Host calls and imports
 
 ```zig
 pub const HostFn = *const fn (call: *Call) Trap!void;
-pub const WasmFunc = struct { target: *anyopaque, func_index: u32 };
 pub const Import = struct {
     module: []const u8, name: []const u8,
-    func: ?HostFn = null, context: ?*anyopaque = null, wasm_func: ?WasmFunc = null,
+    func: ?HostFn = null, context: ?*anyopaque = null, wasm_func: ?FuncRef = null,
     global: ?*Global = null, memory: ?*Memory = null, table: ?*Table = null,
 };
 pub const Imports = []const Import;
@@ -763,8 +757,7 @@ Exactly one binding field must be non-null (`InvalidImportBinding`); duplicate
 bindings for one `(module, name)` are `DuplicateImport`; unused bindings are
 ignored. `context` is auxiliary and does not count as a binding. For a
 `.func` import, the binding is either `func` (a host function, checked against
-`max_results`) or `wasm_func` (`target` is the provider instance's `*Core` as
-`*anyopaque`, and `func_index` names its export; the importer compares the
+`max_results`) or `wasm_func` (a `FuncRef` from the provider; the importer compares the
 provider's actual `FuncType` with its declared type at link time and stores a
 `.foreign` entry; the importer retains the provider Core in
 `retained_imports` unless it is self). Imported tables, globals, and memories
@@ -772,8 +765,8 @@ likewise retain a non-self provider `owner` Core. `Call.init` takes the
 resolved function type, the decoded argument `Value`s, the owner's memory, the
 host context, and the root's `exit_slot` (`&inst.exit_code`). Host funcs run
 synchronously on the interpreter's host stack. A host func may call another
-`Instance` (cross-instance linking); it must not re-enter the same instance
-(documented; no enforcement in v1). `Call.memory()` is the provider's memory
+`Instance` (cross-instance linking). A call to the instance that is running it
+returns `error.ReentrantCall` before any state changes. `Call.memory()` is the provider's memory
 (null when the instance has no memory); WASI handles that by returning
 `errno.FAULT`. `Call.init` seeds the result buffer with type-correct
 zero/null defaults so an unwritten slot never exposes an undefined `Value`
@@ -784,8 +777,8 @@ every declared result bit is set (always true for zero results). After the
 host returns, both `invokeHostIn` and `invokeTopLevelHost` check
 `view.complete()` and return `HostTrap` when any declared result was left
 unwritten (including a gap, even though seeded zero values make the slice safe
-to inspect). Then results are re-encoded with `owner.valueToSlot` into the
-caller's stack at `base` (a `valueToSlot` failure is also `HostTrap`). A wasm
+to inspect). Then results are written with `Value.encode` into the
+caller's stack at `base`. A wasm
 function import does not call `Instance.callFunc` at all: the interpreter
 pushes a frame owned by the provider `Core` on the shared stack (see `call`
 and `call_indirect` above).
@@ -856,14 +849,20 @@ embedder reads `exitCode()`.
   lists nest at most `max_depth = 1024` levels and deeper input fails with
   `error.NestingTooDeep` instead of overflowing the stack). It imports only
   `wasm` (no `wasm-wasi`, no `std.Io` in the library).
-- The runner reads `.wast` files or directories, defaults to `test/testsuite/`
-  when given no path, reads the skip list `docs/slop/wast-skip.txt` (one
+- The runner reads `.wast` files or directories, defaults to `test/testsuite/`,
+  `test/spec/`, and `test/wast/fixtures/` when given no path, reads the skip list `docs/slop/wast-skip.txt` (one
   `path<TAB>reason` line for a whole file or `path:line<TAB>reason` for one
-  top-level case, relative to `test/testsuite/`), and exits nonzero on any
+  top-level case that starts on that line, relative to `test/testsuite/` or to
+  the repository root for the other two directories), and exits nonzero on any
   failure, printing per-file and total pass/fail/skip counts. `main.zig` also
   accepts `--filter=SUBSTR` and `--verbose`, and ignores one leading `--`
   argument so `just wast -- test/...` / `zig build wast -- -- test/...` style
   invocations still parse paths.
+- A run with no failures can still fail on coverage. `Baseline.zig` compares each
+  script with its exact pass and skip counts in `test/wast/expected.txt`. A run
+  over every script also rejects a recorded script that did not run and a skip
+  entry that skipped nothing. Any run that executes no script fails, so a
+  `--filter` with a typo is an error.
 - Text modules are assembled to binary by invoking `wasm-tools parse` through
   `std.process.run` (executable from `WASM_TOOLS` or `wasm-tools` on PATH;
   temp files under `TMPDIR` or `.zig-cache`, cleaned up on exit). wasm-tools
@@ -880,11 +879,15 @@ embedder reads `exitCode()`.
   `assert_uninstantiable`. Expected return patterns include `nan:canonical`,
   `nan:arithmetic`, and `nan:0x...` bit patterns (and either forms); the runner
   compares raw f32/f64 bits. Trap strings map to `Trap` names; invalid vs
-  malformed uses `CompileError` category; unlinkable/uninstantiable use
-  `LinkError`/trap outcomes. Named module imports link `spectest` exports
-  (host funcs, globals, memory, table) and registered instances' exported
-  funcs, globals, memory, and tables; module-to-module function imports bind
-  through `Import.wasm_func` with the provider `inst.core` as `target`, so
+  malformed uses `CompileError` category; uninstantiable uses the trap outcome.
+  `assert_unlinkable` requires one error: `UnknownImport` for "unknown import",
+  and for "incompatible import type" `ImportKindMismatch` when the provider
+  exports another kind, else `ImportTypeMismatch`. The runner binds any export
+  with the imported name, whatever its kind, and leaves the decision to
+  `Instance.spawn`. `spectest` is a registered instance like any other, built
+  from `test/wast/spectest.wat`, which exports host functions again so that the
+  library checks their types; module-to-module function imports bind
+  through `Import.wasm_func` with the provider's `Instance.exportFunc`, so
   `Instance.spawn` checks the signature and cross-instance calls run on the
   shared stack. Skips are recorded, never deleted; the testsuite is a vendored
   corpus at `test/testsuite/` (see `THIRD_PARTY.md`) and is never edited.
@@ -1052,8 +1055,8 @@ pass arguments through `-- {{ ARGS }}`.
   `Instance` values move and a table may be shared via import, so a slot needs
   to carry its owning instance. An aligned pointer into the stable `Core`.
   `funcrefs` slice is O(1) to encode and keeps the table entry at one `u64`.
-  Host-facing values stay `u32` indices; the boundary re-encodes through
-  relative handles so a host cannot forge a pointer.
+  Host-facing values carry the same pointer as `FuncRef`. An index alone loses
+  the owner: B can return A's function, and the host can pass it back to B.
 - Reference-counted `Core` with cycle collection for shared handles and failed
   instantiations: a failed spawn or deinited instance may still have owned
   handles in a table or global the embedder keeps, and instances can import

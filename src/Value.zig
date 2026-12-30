@@ -15,16 +15,15 @@ pub const Valtype = enum(u8) {
     f64 = 0x7C,
     funcref = 0x70,
 
-    /// Decode a slot to a self-contained value of this type. i32/f32 live in
-    /// the low 32 bits; funcref handles decode through `Funcref.index`, so
-    /// null stays null and both owned and relative handles yield an index.
+    /// Decode a slot to a value of this type. i32/f32 live in the low 32 bits;
+    /// a funcref slot decodes to the same reference it was encoded from.
     pub fn decode(self: Valtype, slot: u64) Value {
         return switch (self) {
             .i32 => .{ .i32 = @bitCast(@as(u32, @truncate(slot))) },
             .i64 => .{ .i64 = @bitCast(slot) },
             .f32 => .{ .f32 = @bitCast(@as(u32, @truncate(slot))) },
             .f64 => .{ .f64 = @bitCast(slot) },
-            .funcref => .{ .funcref = Funcref.index(slot) },
+            .funcref => .{ .funcref = Funcref.fromHandle(slot) },
         };
     }
 };
@@ -41,9 +40,13 @@ pub const FuncType = struct {
     }
 };
 
-/// Index in the instance function index space. Values at the host/global
-/// boundary encode as relative handles (`Funcref.relative`), not raw indices.
-pub const FuncRef = u32;
+/// Reference to one function of one instance. Two references are the same
+/// function when the pointers are equal, whichever instance they came through.
+///
+/// A reference is borrowed: it is valid while the owning instance is alive, or
+/// while a `Global` or `Table` holds it. Store it in a host-created `Global` or
+/// `Table` to keep it longer. Like the instance, it belongs to one thread.
+pub const FuncRef = *const Funcref.Obj;
 
 pub const Value = union(enum) {
     i32: i32,
@@ -62,16 +65,15 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Encode to a self-contained slot: i32/f32 zero-extended to 64 bits,
-    /// i64/f64 full width, funcref null as 0 and a relative handle otherwise.
-    /// An instance boundary converts the relative handle to an owned handle.
+    /// Encode to a slot: i32/f32 zero-extended to 64 bits, i64/f64 full width,
+    /// and funcref as its handle, with null as 0.
     pub fn encode(self: Value) u64 {
         return switch (self) {
             .i32 => |v| @as(u64, @as(u32, @bitCast(v))),
             .i64 => |v| @bitCast(v),
             .f32 => |v| @as(u64, @as(u32, @bitCast(v))),
             .f64 => |v| @bitCast(v),
-            .funcref => |ref| if (ref) |index| Funcref.relative(index) else 0,
+            .funcref => |ref| Funcref.toHandle(ref),
         };
     }
 };
@@ -150,6 +152,12 @@ test "valtype encodings" {
     try testing.expectEqual(@as(u8, 0x70), @backingInt(Valtype.funcref));
 }
 
+fn ignoreRef(_: *anyopaque, _: bool) void {}
+
+var test_owner: u8 = 0;
+const test_ops: Funcref.Ops = .{ .retain = &ignoreRef, .release = &ignoreRef };
+const test_func: Funcref.Obj = .{ .instance = &test_owner, .func_index = 3, .ops = &test_ops };
+
 test "slot encode and decode round-trip" {
     const cases = [_]Value{
         .{ .i32 = -1 },
@@ -162,8 +170,7 @@ test "slot encode and decode round-trip" {
         .{ .f64 = -2.25 },
         .{ .f64 = 0.0 },
         .{ .funcref = null },
-        .{ .funcref = 0 },
-        .{ .funcref = 41 },
+        .{ .funcref = &test_func },
     };
     for (cases) |value| {
         const slot = value.encode();
@@ -185,15 +192,13 @@ test "i32 and f32 slots zero-extend, floats keep bits" {
     try testing.expectEqual(wide, Valtype.f64.decode(wide).encode());
 }
 
-test "funcref slots encode null as 0 and relative handles otherwise" {
+test "funcref slots keep the reference and encode null as 0" {
     try testing.expectEqual(@as(u64, 0), (Value{ .funcref = null }).encode());
-    try testing.expectEqual(Funcref.relative(0), (Value{ .funcref = 0 }).encode());
-    try testing.expectEqual(@as(u64, 1), (Value{ .funcref = 0 }).encode());
-    try testing.expectEqual(@as(u64, 83), (Value{ .funcref = 41 }).encode());
-
     try testing.expectEqual(@as(?FuncRef, null), Valtype.funcref.decode(0).funcref);
-    try testing.expectEqual(@as(?FuncRef, 0), Valtype.funcref.decode(1).funcref);
-    try testing.expectEqual(@as(?FuncRef, 41), Valtype.funcref.decode(83).funcref);
+
+    const slot = (Value{ .funcref = &test_func }).encode();
+    try testing.expect(slot != 0);
+    try testing.expectEqual(@as(?FuncRef, &test_func), Valtype.funcref.decode(slot).funcref);
 }
 
 test "func type equality compares params and results" {
@@ -219,7 +224,7 @@ test "results accessors" {
     try testing.expectEqual(@as(u64, 7), results.slice()[0].encode());
 
     var single: Results = .{ .len = 1, .buf = undefined };
-    single.buf[0] = .{ .funcref = 3 };
-    try testing.expectEqual(@as(?FuncRef, 3), single.single().funcref);
+    single.buf[0] = .{ .funcref = &test_func };
+    try testing.expectEqual(@as(?FuncRef, &test_func), single.single().funcref);
     try testing.expectEqual(@as(usize, 1), single.slice().len);
 }

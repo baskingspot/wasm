@@ -1,14 +1,10 @@
-//! Funcref table of opaque 64-bit handles. Entry 0 is the null funcref;
-//! non-zero entries are `Funcref.Handle` values owned by the instance whose
-//! function was stored.
+//! Funcref table. `get`, `set`, and `fill` use the same `FuncRef` as
+//! `Value.funcref`; `entries` stores each one as a `Funcref.Handle`.
 //!
-//! A table can be shared between instances through imports: entries carry the
-//! owning instance inside owned handles, so any instance can `call_indirect`
-//! through them correctly. Embedders see only opaque handles: `get`, `set`,
-//! `fill`, and `grow` take and return `u64` handles, and table entries are not
-//! interchangeable with `Value.funcref` indices.
+//! A table can be shared between instances through imports: a reference names
+//! its owning instance, so any instance can `call_indirect` through it.
 //!
-//! Each stored owned handle whose owner differs from the table's `owner`
+//! Each stored handle whose owner differs from the table's `owner`
 //! retains that Core; overwriting or deiniting releases it. Owned tables have
 //! their creating Core as `owner` (so their own handles need no retain cycle);
 //! host tables have a null owner and retain every stored handle's Core.
@@ -20,6 +16,7 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const Funcref = @import("Funcref.zig");
+const FuncRef = @import("Value.zig").FuncRef;
 
 pub const Table = @This();
 
@@ -66,8 +63,8 @@ pub fn deinit(self: *Table) void {
     self.* = undefined;
 }
 
-/// True when `handle` is an owned handle whose Core is not this table's owner,
-/// so it needs a retain/release pair here.
+/// True when the Core behind `handle` is not this table's owner, so the handle
+/// needs a retain/release pair here.
 fn tracks(self: *const Table, handle: u64) bool {
     const handle_owner = Funcref.owner(handle) orelse return false;
     return if (self.owner) |table_owner| handle_owner != table_owner else true;
@@ -77,14 +74,15 @@ pub fn size(self: *const Table) u32 {
     return @intCast(self.entries.len);
 }
 
-pub fn get(self: *const Table, i: u32) Error!u64 {
+pub fn get(self: *const Table, i: u32) Error!?FuncRef {
     const range = self.checkedRange(i, 1) orelse return error.TableOutOfBounds;
-    return self.entries[range.start];
+    return Funcref.fromHandle(self.entries[range.start]);
 }
 
-pub fn set(self: *Table, i: u32, val: u64) Error!void {
+pub fn set(self: *Table, i: u32, ref: ?FuncRef) Error!void {
     const range = self.checkedRange(i, 1) orelse return error.TableOutOfBounds;
     const external = self.owner == null;
+    const val = Funcref.toHandle(ref);
     if (self.tracks(val)) Funcref.retain(val, external);
     const old = self.entries[range.start];
     self.entries[range.start] = val;
@@ -107,10 +105,11 @@ pub fn grow(self: *Table, delta: u32) i32 {
     return old_i32;
 }
 
-pub fn fill(self: *Table, start: u32, val: u64, count: u32) Error!void {
+pub fn fill(self: *Table, start: u32, ref: ?FuncRef, count: u32) Error!void {
     const range = self.checkedRange(start, count) orelse return error.TableOutOfBounds;
     const slice = self.entries[range.start..range.stop];
     const external = self.owner == null;
+    const val = Funcref.toHandle(ref);
     // Retain every new occurrence before releasing any old one so filling a
     // range with a handle already in it cannot drop the last reference.
     if (self.tracks(val)) {
@@ -153,98 +152,93 @@ fn checkedRange(self: *const Table, offset: u32, len: u64) ?Range {
     return .{ .start = @intCast(offset), .stop = @intCast(end) };
 }
 
-test "init zeroes entries and get/set store opaque handles" {
+fn ignoreRef(_: *anyopaque, _: bool) void {}
+
+const ignore_ops: Funcref.Ops = .{ .retain = &ignoreRef, .release = &ignoreRef };
+var test_owner: u8 = 0;
+
+/// Distinct functions of one owner, for tests that only track identity.
+const test_funcs = blk: {
+    var funcs: [5]Funcref.Obj = undefined;
+    for (&funcs, 0..) |*func, i| {
+        func.* = .{ .instance = &test_owner, .func_index = i, .ops = &ignore_ops };
+    }
+    break :blk funcs;
+};
+
+fn setAll(table: *Table, indices: []const ?u32) !void {
+    for (indices, 0..) |index, i| {
+        try table.set(@intCast(i), if (index) |n| &test_funcs[n] else null);
+    }
+}
+
+fn expectAll(table: *const Table, indices: []const ?u32) !void {
+    try testing.expectEqual(indices.len, table.entries.len);
+    for (indices, 0..) |index, i| {
+        const expected: ?FuncRef = if (index) |n| &test_funcs[n] else null;
+        try testing.expectEqual(expected, try table.get(@intCast(i)));
+    }
+}
+
+test "init nulls entries and get/set keep funcref identity" {
     var table: Table = try .init(testing.allocator, 2, 3);
     defer table.deinit();
 
     try testing.expectEqual(@as(u32, 2), table.size());
-    try testing.expectEqual(@as(u64, 0), table.entries[0]);
-    try testing.expectEqual(@as(u64, 0), try table.get(0));
-
-    // Relative handles are stored verbatim and need no owner references.
-    try table.set(1, Funcref.relative(0));
-    try testing.expectEqual(Funcref.relative(0), table.entries[1]);
-    try testing.expectEqual(Funcref.relative(0), try table.get(1));
-
-    try table.set(1, Funcref.relative(77));
-    try testing.expectEqual(Funcref.relative(77), table.entries[1]);
-    try table.set(1, 0);
-    try testing.expectEqual(@as(u64, 0), try table.get(1));
+    try expectAll(&table, &.{ null, null });
+    try table.set(1, &test_funcs[0]);
+    try expectAll(&table, &.{ null, 0 });
+    try table.set(1, &test_funcs[4]);
+    try expectAll(&table, &.{ null, 4 });
+    try table.set(1, null);
+    try expectAll(&table, &.{ null, null });
 
     try testing.expectError(error.TableOutOfBounds, table.get(2));
-    try testing.expectError(error.TableOutOfBounds, table.set(2, 1));
+    try testing.expectError(error.TableOutOfBounds, table.set(2, null));
     try testing.expectError(error.TableOutOfBounds, table.get(0xFFFF_FFFF));
 }
 
 test "fill and copy respect bounds and overlap" {
     var table: Table = try .init(testing.allocator, 4, 4);
     defer table.deinit();
-    for (0..4) |i| table.entries[i] = Funcref.relative(@intCast(i + 1));
 
-    const seven = Funcref.relative(7);
-    try table.fill(1, seven, 2);
-    try testing.expectEqualSlices(
-        u64,
-        &.{ Funcref.relative(1), seven, seven, Funcref.relative(4) },
-        table.entries,
-    );
-    try table.fill(0, 0, 4);
-    try testing.expectEqualSlices(u64, &.{ 0, 0, 0, 0 }, table.entries);
+    try setAll(&table, &.{ 0, 1, 2, 3 });
+    try table.fill(1, &test_funcs[4], 2);
+    try expectAll(&table, &.{ 0, 4, 4, 3 });
+    try table.fill(0, null, 4);
+    try expectAll(&table, &.{ null, null, null, null });
 
-    for (0..4) |i| table.entries[i] = Funcref.relative(@intCast(i + 1));
+    try setAll(&table, &.{ 0, 1, 2, 3 });
     try table.copy(1, 0, 3);
-    try testing.expectEqualSlices(u64, &.{
-        Funcref.relative(1),
-        Funcref.relative(1),
-        Funcref.relative(2),
-        Funcref.relative(3),
-    }, table.entries);
+    try expectAll(&table, &.{ 0, 0, 1, 2 });
     try table.copy(0, 1, 3);
-    try testing.expectEqualSlices(u64, &.{
-        Funcref.relative(1),
-        Funcref.relative(2),
-        Funcref.relative(3),
-        Funcref.relative(3),
-    }, table.entries);
+    try expectAll(&table, &.{ 0, 1, 2, 2 });
 
-    try testing.expectError(error.TableOutOfBounds, table.fill(3, 1, 2));
+    try testing.expectError(error.TableOutOfBounds, table.fill(3, null, 2));
     try testing.expectError(error.TableOutOfBounds, table.copy(0, 3, 2));
     try testing.expectError(error.TableOutOfBounds, table.copy(3, 0, 2));
-    try table.fill(4, 1, 0);
-    try testing.expectEqualSlices(u64, &.{
-        Funcref.relative(1),
-        Funcref.relative(2),
-        Funcref.relative(3),
-        Funcref.relative(3),
-    }, table.entries);
-    try testing.expectError(error.TableOutOfBounds, table.fill(5, 1, 0));
-    try testing.expectError(error.TableOutOfBounds, table.fill(0xFFFF_FFFF, 1, 2));
+    try table.fill(4, null, 0);
+    try expectAll(&table, &.{ 0, 1, 2, 2 });
+    try testing.expectError(error.TableOutOfBounds, table.fill(5, null, 0));
+    try testing.expectError(error.TableOutOfBounds, table.fill(0xFFFF_FFFF, null, 2));
 }
 
 test "copy checks bounds before mutating" {
     var table: Table = try .init(testing.allocator, 4, 4);
     defer table.deinit();
-    for (0..4) |i| table.entries[i] = Funcref.relative(@intCast(i + 1));
-
+    try setAll(&table, &.{ 0, 1, 2, 3 });
     try testing.expectError(error.TableOutOfBounds, table.copy(0, 3, 2));
-    try testing.expectEqualSlices(u64, &.{
-        Funcref.relative(1),
-        Funcref.relative(2),
-        Funcref.relative(3),
-        Funcref.relative(4),
-    }, table.entries);
+    try expectAll(&table, &.{ 0, 1, 2, 3 });
 }
 
-test "grow returns old size, zeroes new entries, and caps at max" {
+test "grow returns old size, nulls new entries, and caps at max" {
     var table: Table = try .init(testing.allocator, 2, 4);
     defer table.deinit();
-    try table.set(0, Funcref.relative(9));
+    try table.set(0, &test_funcs[2]);
 
     try testing.expectEqual(@as(i32, 2), table.grow(2));
     try testing.expectEqual(@as(u32, 4), table.size());
-    try testing.expectEqual(@as(u64, 0), table.entries[2]);
-    try testing.expectEqual(@as(u64, 0), table.entries[3]);
-    try testing.expectEqual(Funcref.relative(9), try table.get(0));
+    try expectAll(&table, &.{ 2, null, null, null });
 
     try testing.expectEqual(@as(i32, -1), table.grow(1));
     try testing.expectEqual(@as(u32, 4), table.size());
@@ -253,7 +247,7 @@ test "grow returns old size, zeroes new entries, and caps at max" {
     var grown: Table = try .init(testing.allocator, 0, 2);
     defer grown.deinit();
     try testing.expectEqual(@as(i32, 0), grown.grow(2));
-    try testing.expectEqualSlices(u64, &.{ 0, 0 }, grown.entries);
+    try expectAll(&grown, &.{ null, null });
 }
 
 const RefProbe = struct {
@@ -277,22 +271,21 @@ const test_ops: Funcref.Ops = .{ .retain = &probeRetain, .release = &probeReleas
 
 test "owned handles retain and release their Core across table operations" {
     var probe: RefProbe = .{};
-    var object: Funcref.Obj = .{ .instance = &probe, .func_index = 1, .ops = &test_ops };
-    const handle = Funcref.owned(&object);
+    const object: Funcref.Obj = .{ .instance = &probe, .func_index = 1, .ops = &test_ops };
 
     var table: Table = try .init(testing.allocator, 3, 4);
 
     // Store retains; overwriting with the same handle balances internally.
-    try table.set(0, handle);
+    try table.set(0, &object);
     try testing.expectEqual(@as(u32, 1), probe.retains);
     try testing.expectEqual(@as(u32, 0), probe.releases);
-    try table.set(0, handle);
+    try table.set(0, &object);
     try testing.expectEqual(@as(u32, 2), probe.retains);
     try testing.expectEqual(@as(u32, 1), probe.releases);
 
     // Fill with an already stored handle: retain every new occurrence, then
     // release every old occurrence.
-    try table.fill(0, handle, 3);
+    try table.fill(0, &object, 3);
     try testing.expectEqual(@as(u32, 5), probe.retains);
     try testing.expectEqual(@as(u32, 2), probe.releases);
 
@@ -302,12 +295,12 @@ test "owned handles retain and release their Core across table operations" {
     try testing.expectEqual(@as(u32, 4), probe.releases);
 
     // Clearing releases the remaining entries.
-    try table.fill(0, 0, 3);
+    try table.fill(0, null, 3);
     try testing.expectEqual(@as(u32, 7), probe.retains);
     try testing.expectEqual(@as(u32, 7), probe.releases);
 
     // Deinit releases anything still stored.
-    try table.set(1, handle);
+    try table.set(1, &object);
     table.deinit();
     try testing.expectEqual(@as(u32, 8), probe.retains);
     try testing.expectEqual(@as(u32, 8), probe.releases);
@@ -315,13 +308,12 @@ test "owned handles retain and release their Core across table operations" {
 
 test "table owned by a Core skips references to its own handles" {
     var probe: RefProbe = .{};
-    var object: Funcref.Obj = .{ .instance = &probe, .func_index = 0, .ops = &test_ops };
-    const handle = Funcref.owned(&object);
+    const object: Funcref.Obj = .{ .instance = &probe, .func_index = 0, .ops = &test_ops };
 
     var table: Table = try .init(testing.allocator, 1, 1);
     table.owner = @ptrCast(&probe);
-    try table.set(0, handle);
-    try table.set(0, 0);
+    try table.set(0, &object);
+    try table.set(0, null);
     table.deinit();
     try testing.expectEqual(@as(u32, 0), probe.retains);
     try testing.expectEqual(@as(u32, 0), probe.releases);
@@ -329,17 +321,16 @@ test "table owned by a Core skips references to its own handles" {
 
 test "copyFrom transfers handles between tables with correct references" {
     var probe: RefProbe = .{};
-    var object: Funcref.Obj = .{ .instance = &probe, .func_index = 5, .ops = &test_ops };
-    const handle = Funcref.owned(&object);
+    const object: Funcref.Obj = .{ .instance = &probe, .func_index = 5, .ops = &test_ops };
 
     var src: Table = try .init(testing.allocator, 2, 2);
     defer src.deinit();
     var dst: Table = try .init(testing.allocator, 2, 2);
     defer dst.deinit();
 
-    try src.set(0, handle);
+    try src.set(0, &object);
     try testing.expectEqual(@as(u32, 1), probe.retains);
     try dst.copyFrom(&src, 1, 0, 1);
     try testing.expectEqual(@as(u32, 2), probe.retains);
-    try testing.expectEqual(handle, try dst.get(1));
+    try testing.expectEqual(@as(?FuncRef, &object), try dst.get(1));
 }
