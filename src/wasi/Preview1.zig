@@ -9,6 +9,7 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Io = std.Io;
+const Allocator = std.mem.Allocator;
 const testing = std.testing;
 
 const wasm = @import("wasm");
@@ -854,7 +855,7 @@ fn readU32(mem: *Memory, ptr: u32) Trap!u32 {
     return abi.readU32(try mem.read(ptr, 4));
 }
 
-fn writeU32(mem: *Memory, ptr: u32, value: u32) Trap!void {
+fn writeU32(mem: *Memory, ptr: u32, value: u32) error{MemoryOutOfBounds}!void {
     var buf: [4]u8 = undefined;
     abi.writeU32(&buf, value);
     try mem.write(ptr, &buf);
@@ -1884,7 +1885,7 @@ fn invoke(
     if (sig.results.len != 1) return error.NotErrnoFunction;
     if (raw_args.len != sig.params.len) return error.ArgumentCountMismatch;
 
-    var params: [invocation_capacity]wasm.Valtype = undefined;
+    var params: [invocation_capacity]Valtype = undefined;
     var arg_values: [invocation_capacity]wasm.Value = undefined;
     for (sig.params, 0..) |param, index| {
         const raw = raw_args[index];
@@ -1899,8 +1900,8 @@ fn invoke(
             },
         }
     }
-    const result_types = [_]wasm.Valtype{.i32};
-    const func_type: wasm.FuncType = .{
+    const result_types = [_]Valtype{.i32};
+    const func_type: FuncType = .{
         .params = params[0..sig.params.len],
         .results = &result_types,
     };
@@ -2158,9 +2159,9 @@ test "proc_exit sets the exit code and sched_yield succeeds" {
     );
 
     var exit_code: ?u32 = null;
-    const exit_params = [_]wasm.Valtype{.i32};
-    const no_results: [0]wasm.Valtype = .{};
-    const exit_type: wasm.FuncType = .{ .params = &exit_params, .results = &no_results };
+    const exit_params = [_]Valtype{.i32};
+    const no_results: [0]Valtype = .{};
+    const exit_type: FuncType = .{ .params = &exit_params, .results = &no_results };
     const exit_values = [_]wasm.Value{.{ .i32 = 7 }};
     var call: Call = .init(&exit_type, &exit_values, &memory, @ptrCast(&preview), &exit_code);
     const exit_entry = findImport(table, "proc_exit").?;
@@ -2227,9 +2228,9 @@ test "call without memory returns FAULT" {
     defer caps.deinit();
     var preview: Preview1 = .init(&caps);
     const table = preview.imports();
-    const params = [_]wasm.Valtype{ .i32, .i32 };
-    const results = [_]wasm.Valtype{.i32};
-    const func_type: wasm.FuncType = .{ .params = &params, .results = &results };
+    const params = [_]Valtype{ .i32, .i32 };
+    const results = [_]Valtype{.i32};
+    const func_type: FuncType = .{ .params = &params, .results = &results };
     const values = [_]wasm.Value{ .{ .i32 = 0 }, .{ .i32 = 0 } };
     var call: Call = .init(&func_type, &values, null, @ptrCast(&preview), null);
     const entry = findImport(table, "args_sizes_get").?;
@@ -2692,7 +2693,7 @@ test "poll_oneoff honors absolute and relative deadlines with a manual clock" {
 }
 
 fn buildWasiImportModule(
-    gpa: std.mem.Allocator,
+    gpa: Allocator,
     name: []const u8,
     params: []const Valtype,
     results: []const Valtype,
@@ -2830,7 +2831,10 @@ test "path_open closes host fds on allocFd quota, OOB result, and splitParent er
         .NOENT,
     );
 
-    // Fill the descriptor table to max_fds so allocFd fails with MFILE.
+    // Fill every descriptor slot up to max_fds so allocFd fails with MFILE.
+    for (caps.fds.items) |*slot| {
+        if (slot.* == null) slot.* = Fd.standard(.stdin);
+    }
     try caps.fds.ensureTotalCapacity(caps.gpa, Capabilities.max_fds);
     while (caps.fds.items.len < Capabilities.max_fds) {
         try caps.fds.append(caps.gpa, Fd.standard(.stdin));
