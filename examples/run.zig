@@ -301,10 +301,16 @@ fn printTrap(
     err: anyerror,
     info: wasm.TrapInfo,
 ) !void {
-    if (module_instance != null and module_instance.? == info.instance) {
-        if (module.functionName(info.function)) |name| {
-            try stderr.print("trap: {s} (function {d} ({s}), offset {d})\n", .{
-                @errorName(err), info.function, name, info.offset,
+    if (module_instance) |id| {
+        if (id == info.instance) {
+            if (module.functionName(info.function)) |name| {
+                try stderr.print("trap: {s} (function {d} ({s}), offset {d})\n", .{
+                    @errorName(err), info.function, name, info.offset,
+                });
+                return;
+            }
+            try stderr.print("trap: {s} (function {d}, offset {d})\n", .{
+                @errorName(err), info.function, info.offset,
             });
             return;
         }

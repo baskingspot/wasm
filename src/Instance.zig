@@ -9,7 +9,6 @@
 const std = @import("std");
 const atomic = std.atomic;
 const assert = std.debug.assert;
-const atomic = std.atomic;
 const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
@@ -2772,7 +2771,10 @@ test "direct host traps and start diagnostics identify the import" {
     raw.imports = &import_entries;
     raw.exports = &export_entries;
     raw.import_func_count = 2;
-    var call_module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    var harness: TestHarness = .empty;
+    harness.raw = raw;
+    harness.func_types = &func_types;
+    var call_module = harness.module();
     defer call_module.deinit();
     var inst: Instance = try .spawn(gpa, &call_module, .{ .imports = &bindings });
     defer inst.deinit();
@@ -2784,7 +2786,8 @@ test "direct host traps and start diagnostics identify the import" {
     try testing.expectEqual(@as(u32, 22), info.offset);
 
     raw.start = 1;
-    var start_module = (TestHarness{ .raw = raw, .func_types = &func_types }).module();
+    harness.raw = raw;
+    var start_module = harness.module();
     defer start_module.deinit();
     var diag: Diagnostics = .empty;
     try testing.expectError(error.HostTrap, Instance.spawn(gpa, &start_module, .{
