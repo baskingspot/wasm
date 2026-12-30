@@ -39,7 +39,7 @@ WASI preview1 host). Interpreter only. No JIT in v1.
 
 - WebAssembly core 1.0 and the proposals default toolchains emit: sign
   extension, nontrapping float-to-int, multi-value, mutable globals, extended
-  const, bulk memory, reference types without GC (funcref tables), and
+  const, bulk memory, reference types limited to `funcref` and one table, and
   `call_indirect` overlong encodings.
 - WASI preview1 (`wasi_snapshot_preview1`) host functions.
 - Resource limits from the first line of the interpreter: fuel, max memory
@@ -49,12 +49,16 @@ WASI preview1 host). Interpreter only. No JIT in v1.
 
 ### Out of v1
 
-The validator rejects these with a named error and the byte offset:
+Compilation rejects a module that uses one of the WebAssembly features below and
+reports the byte offset. The error does not always name the feature: an exception
+tag section fails as `BadSectionOrder`, and a GC struct type as `BadFuncType`.
 
 - `simd128`.
 - Threads and atomics, shared memory, and `wasi.thread-spawn`.
 - GC, exception handling, tail calls.
 - `memory64` and multiple memories.
+- `externref`, typed references, and multiple tables. Core 2.0 includes
+  `externref` and multiple tables, so v1 is a subset of it.
 - Components and WASI 0.2 or 0.3 (WIT, generated bindings).
 - Emscripten `env.*` imports. Standalone Emscripten is a shim package on top
   if it is ever wanted; it is not core.
