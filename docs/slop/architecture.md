@@ -909,8 +909,8 @@ embedder reads `exitCode()`.
   `Instance.spawn` checks the signature and cross-instance calls run on the
   shared stack. Skips are recorded, never deleted; the testsuite is a vendored
   corpus at `test/testsuite/` (see `THIRD_PARTY.md`) and is never edited.
-- Observed full run (2026-12-26, `wasm-tools` 1.264.0 from the dev shell):
-  25411 passed, 0 failed, 2913 skipped across 297 files; 83 in-scope files
+- Observed full run (2026-12-29, commit `1bf1505`, `wasm-tools` 1.264.0 from the dev
+  shell): 26075 passed, 0 failed, 2930 skipped across 303 files; 89 files run
   plus 214 file-skipped files; 0 failed files. `just wast
   test/testsuite/i32.wast`, `just wast -- test/testsuite/i32.wast`, and
   `zig build wast -- test/testsuite/i32.wast` all run the selected file.

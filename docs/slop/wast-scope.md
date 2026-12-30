@@ -238,16 +238,16 @@ Largest skips are generated suites whose valid modules embed out-of-cut features
 - Surprises from the vendored corpus (newer proposals merged into top-level core-named files): exception-handling tags in `imports.wast`, `linking.wast`, `exports.wast`, `instance.wast`; multi-memory in `memory_grow.wast`, `memory_size_import.wast`, `imports0-4`, `linking0-3`, and the numbered shards; multi-table in `table_copy.wast`/`table_init.wast`; GC/typed refs in `br_table.wast`, `select.wast`, `elem.wast`, `global.wast`, `local_init.wast`, `ref_null.wast`, `unreached-invalid.wast`, `unreached-valid.wast`, `br_if.wast`, `func.wast`, and `local_tee.wast`; table initializer expressions (GC encoding 0x40) in `global.wast`, `table.wast`, and elem binary modules; and WAT custom-annotation tests in `annotations.wast` and `custom/*`.
 - `table_fill.wast`, `table_get.wast`, `table_set.wast`, `table_size.wast`, `ref_null.wast`, `local_init.wast`, and `instance.wast` are top-level core names but have no runnable v1 cases, so they are file-level skipped with feature reasons rather than hundreds of dependent line entries. If the runner gains externref/multi-table support later, review these categories first.
 
-## Observed results (2026-12-26)
+## Observed results (2026-12-29)
 
-Full run (`PATH=/nix/store/6raviiiw7hk2anygmfq4nv4qz59lynnj-wasm-tools-1.264.0/bin:$PATH zig build wast`) exits 0:
+Full `just wast` run at commit `1bf1505`, over `test/testsuite/`, `test/spec/`, and `test/wast/fixtures/`, exits 0:
 
 | Result                    | Count |
 | ------------------------- | ----: |
-| Command assertions passed | 25411 |
+| Command assertions passed | 26075 |
 | Failed                    |     0 |
-| Skipped                   |  2913 |
-| Files run                 |   297 |
+| Skipped                   |  2930 |
+| Files, run and skipped    |   303 |
 | Failed files              |     0 |
 | File-skipped files        |   214 |
 
