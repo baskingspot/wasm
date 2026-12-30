@@ -406,7 +406,7 @@ pub const Core = struct {
     refs: u32 = 1,                 // total references (internal + external)
     external_refs: u32 = 1,        // roots: the Instance plus host-owned tables/globals
     destroying: bool = false,      // ignore retain/release during teardown
-    // GC bookkeeping: gc_prev/gc_next live-core list, gc_mark, gc_queue_next, gc_collecting
+    // GC bookkeeping: gc_prev/gc_next live-core list, gc_mark, gc_pending_next, gc_collecting
     pub fn retainRef(self: *Core) void;      // internal edge: refs += 1 (no-op if destroying)
     pub fn retainExternal(self: *Core) void; // root: refs += 1, external_refs += 1
     pub fn releaseRef(self: *Core) void;     // internal release; destroy at refs == 0

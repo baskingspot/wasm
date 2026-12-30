@@ -170,29 +170,29 @@ fn handleOwnerCore(handle: u64) ?*Core {
     return @ptrCast(@alignCast(owner_ptr));
 }
 
-fn gcEnqueue(head: *?*Core, tail: *?*Core, core: *Core) void {
+/// Marks `core` and pushes it on the stack of Cores whose edges are unread.
+fn gcPush(pending: *?*Core, core: *Core) void {
     if (core.destroying or core.gc_mark) return;
     core.gc_mark = true;
-    core.gc_queue_next = null;
-    if (tail.*) |last| last.gc_queue_next = core else head.* = core;
-    tail.* = core;
+    core.gc_pending_next = pending.*;
+    pending.* = core;
 }
 
-fn gcEnqueueCoreEdges(head: *?*Core, tail: *?*Core, core: *Core) void {
-    for (core.retained_imports.items) |target| gcEnqueue(head, tail, target);
+fn gcPushEdges(pending: *?*Core, core: *Core) void {
+    for (core.retained_imports.items) |target| gcPush(pending, target);
     const raw = &core.module.raw;
     const tstart: usize = @intCast(importCount(raw, .table));
     for (0..raw.tables.len) |i| {
         const table = core.tables[tstart + i];
         for (table.entries) |handle| {
-            if (handleOwnerCore(handle)) |target| gcEnqueue(head, tail, target);
+            if (handleOwnerCore(handle)) |target| gcPush(pending, target);
         }
     }
     const gstart: usize = @intCast(importCount(raw, .global));
     for (0..raw.globals.len) |i| {
         const global = core.globals[gstart + i];
         if (global.valtype != .funcref) continue;
-        if (handleOwnerCore(global.getSlot())) |target| gcEnqueue(head, tail, target);
+        if (handleOwnerCore(global.getSlot())) |target| gcPush(pending, target);
     }
 }
 
@@ -205,16 +205,15 @@ fn collectUnreachable() void {
     var core = live_cores;
     while (core) |current| : (core = current.gc_next) current.gc_mark = false;
 
-    var head: ?*Core = null;
-    var tail: ?*Core = null;
+    var pending: ?*Core = null;
     core = live_cores;
     while (core) |current| : (core = current.gc_next) {
-        if (current.external_refs > 0) gcEnqueue(&head, &tail, current);
+        if (current.external_refs > 0) gcPush(&pending, current);
     }
-    while (head) |current| {
-        head = current.gc_queue_next;
-        current.gc_queue_next = null;
-        gcEnqueueCoreEdges(&head, &tail, current);
+    while (pending) |current| {
+        pending = current.gc_pending_next;
+        current.gc_pending_next = null;
+        gcPushEdges(&pending, current);
     }
 
     var has_collect = false;
@@ -313,7 +312,7 @@ pub const Core = struct {
     gc_prev: ?*Core,
     gc_next: ?*Core,
     gc_mark: bool,
-    gc_queue_next: ?*Core,
+    gc_pending_next: ?*Core,
     gc_collecting: bool,
 
     pub fn init(
@@ -345,7 +344,7 @@ pub const Core = struct {
             .gc_prev = null,
             .gc_next = null,
             .gc_mark = false,
-            .gc_queue_next = null,
+            .gc_pending_next = null,
             .gc_collecting = false,
         };
     }
@@ -3201,6 +3200,48 @@ test "unreachable core cycles collect without teardown allocations" {
     try testing.expectEqual(@as(?*Core, null), live_cores);
     try testing.expectEqual(allocations, failing.allocations);
     try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+/// Spawns the module `build` writes. The Core keeps the compiled backing.
+fn spawnBuilt(comptime build: anytype, imports: []const Import) !Instance {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try build(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+    return Instance.spawn(gpa, &module, .{ .imports = imports });
+}
+
+fn tableBinding(table: *Table) [1]Import {
+    return .{.{ .module = "env", .name = "tab", .table = table }};
+}
+
+/// Checks the number of registered Cores. A failure sweeps stranded Cores so
+/// they do not outlive this test's allocator.
+fn expectLiveCores(expected: usize) !void {
+    var count: usize = 0;
+    var core = live_cores;
+    while (core) |current| : (core = current.gc_next) count += 1;
+    errdefer collectUnreachable();
+    try testing.expectEqual(expected, count);
+}
+
+test "collection keeps a core that only another core reaches" {
+    var a = try spawnBuilt(buildTableProvider, &.{});
+    const table = a.exportTable("tab").?;
+    const imports = tableBinding(table);
+    var c = try spawnBuilt(buildTableCaller, &imports);
+    var b = try spawnBuilt(buildI32Provider, &.{});
+    try table.set(0, b.funcRef(0));
+
+    // C is the only root. It reaches B through A's table.
+    a.deinit();
+    b.deinit();
+    try expectLiveCores(3);
+    try testing.expectEqual(@as(i32, 33), (try c.call("call", .{0})).single().i32);
+    c.deinit();
+    try expectLiveCores(0);
 }
 
 /// Provider whose function clears the imported table entry before returning.
