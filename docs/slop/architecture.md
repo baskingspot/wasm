@@ -528,7 +528,7 @@ retained); allocate defined memory at initial pages (zeroed) and defined
 tables at initial size (zero handles), setting `memory.owner = core` and
 `table.owner = core`; apply active
 element then data segments (out-of-bounds -> `TableOutOfBounds`/
-`MemoryOutOfBounds` with `Diagnostics`); mark active segments dropped; allocate
+`MemoryOutOfBounds` with `Diagnostics`); drop each active or declarative segment as it is applied; allocate
 `values`/`frames` stack buffers; run `start` if present. Limits: initial
 pages/elements above the cap -> `MemoryLimitExceeded`/`TableLimitExceeded`.
 Imported memory or table whose current size exceeds the instance cap is the

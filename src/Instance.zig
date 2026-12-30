@@ -1250,6 +1250,8 @@ fn initDefinedTables(
     }
 }
 
+/// Applies segments in order and drops each one as it is applied, so a trap
+/// leaves the trapping segment and every later one undropped.
 fn initSegments(
     self: *Instance,
     raw: *const RawModule,
@@ -1257,7 +1259,10 @@ fn initSegments(
 ) SpawnError!void {
     const validated = &self.module.validated;
     for (raw.elements, 0..) |segment, i| {
-        const offset_ops = validated.elem_offsets[i] orelse continue;
+        const offset_ops = validated.elem_offsets[i] orelse {
+            if (segment.mode == .declarative) self.elem_dropped[i] = true;
+            continue;
+        };
         const start: u32 = @truncate(try self.evalConst(offset_ops));
         const table = self.tables[segment.table_index];
         const exprs = validated.elem_inits[i];
@@ -1274,9 +1279,7 @@ fn initSegments(
         for (exprs, 0..) |expr, j| {
             try table.set(start + @as(u32, @intCast(j)), self.core.elemRef(expr));
         }
-    }
-    for (raw.elements, 0..) |segment, i| {
-        if (segment.mode != .passive) self.elem_dropped[i] = true;
+        self.elem_dropped[i] = true;
     }
     for (raw.data, 0..) |segment, i| {
         const offset_ops = validated.data_offsets[i] orelse continue;
@@ -1289,9 +1292,7 @@ fn initSegments(
             setDiagnostics(diagnostics, segment.offset_bytes, null, "data segment out of bounds");
             return error.MemoryOutOfBounds;
         };
-    }
-    for (raw.data, 0..) |segment, i| {
-        if (segment.mode != .passive) self.data_dropped[i] = true;
+        self.data_dropped[i] = true;
     }
 }
 
@@ -3428,6 +3429,81 @@ test "releases that cannot strand a core do not scan" {
     a.deinit();
     try testing.expectEqual(before, test_collections);
     try expectLiveCores(0);
+}
+
+/// Body that runs `op segment 0` (`table.init` or `memory.init`) for one item
+/// at 0 and returns 1.
+fn segmentInitBody(op: u8, segment: u8) [14]u8 {
+    return .{ 0, 0x41, 0, 0x41, 0, 0x41, 1, 0xfc, op, segment, 0, 0x41, 1, 0x0b };
+}
+
+/// Segment 2 is out of bounds for a four-entry table. Function `i` runs
+/// `table.init` from segment `i`; segment 0 stores all four functions.
+fn buildElemTrap(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{ 0, 0, 0, 0 });
+    const elem_sec = [_]u8{
+        0x04,
+        0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x01, 0x02, 0x03, // active at 0
+        0x03, 0x00, 0x01, 0x00, // declarative
+        0x00, 0x41, 0x04, 0x0b, 0x01, 0x00, // active at 4
+        0x03, 0x00, 0x01, 0x00, // declarative
+    };
+    w.section(9, &elem_sec);
+    w.codeSection(&.{
+        &segmentInitBody(0x0c, 0),
+        &segmentInitBody(0x0c, 1),
+        &segmentInitBody(0x0c, 2),
+        &segmentInitBody(0x0c, 3),
+    });
+}
+
+/// Data segment 1 starts one byte past a one-page memory. Function `i` runs
+/// `memory.init` from segment `i`.
+fn buildDataTrap(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{ 0, 0 });
+    const memory_sec = [_]u8{ 0x01, 0x00, 0x01 };
+    w.section(5, &memory_sec);
+    const elem_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01 };
+    w.section(9, &elem_sec);
+    w.section(12, &.{2});
+    w.codeSection(&.{ &segmentInitBody(0x08, 0), &segmentInitBody(0x08, 1) });
+    // i32.const 65536 in signed LEB128 is 0x80 0x80 0x04.
+    const data_sec = [_]u8{
+        0x02,
+        0x00, 0x41, 0x00, 0x0b, 0x01, 'a', // active at 0
+        0x00, 0x41, 0x80, 0x80, 0x04, 0x0b, 0x01, 'b', // active at 65536
+    };
+    w.section(11, &data_sec);
+}
+
+test "a spawn trap drops only the segments applied before it" {
+    var caller = try spawnBuilt(buildI32Provider, &.{});
+    defer caller.deinit();
+    var table: Table = try .init(testing.allocator, 4, 4);
+    defer table.deinit();
+    const imports = tableBinding(&table);
+
+    try testing.expectError(error.TableOutOfBounds, spawnBuilt(buildElemTrap, &imports));
+    var refs: [4]FuncRef = undefined;
+    for (&refs, 0..) |*ref, i| ref.* = (try table.get(@intCast(i))).?;
+    for (refs[0..2]) |ref| {
+        try testing.expectError(error.TableOutOfBounds, caller.callRef(ref, &.{}));
+    }
+    for (refs[2..]) |ref| {
+        try testing.expectEqual(@as(i32, 1), (try caller.callRef(ref, &.{})).single().i32);
+    }
+
+    try testing.expectError(error.MemoryOutOfBounds, spawnBuilt(buildDataTrap, &imports));
+    const applied = (try table.get(0)).?;
+    const trapped = (try table.get(1)).?;
+    try testing.expectError(error.MemoryOutOfBounds, caller.callRef(applied, &.{}));
+    try testing.expectEqual(@as(i32, 1), (try caller.callRef(trapped, &.{})).single().i32);
 }
 
 /// Provider whose function clears the imported table entry before returning.
