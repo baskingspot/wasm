@@ -48,7 +48,7 @@ Not implemented:
 ## Install
 
 ```sh
-zig fetch --save git+https://github.com/baskingspot/wasm
+zig fetch --save https://baskingspot.dev/wasm/v0.1.0.tar.gz
 ```
 
 Add the modules to your build:

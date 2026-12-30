@@ -25,7 +25,7 @@ The [API reference](api/) documents every public symbol.
 Add the package to `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/baskingspot/wasm
+zig fetch --save https://baskingspot.dev/wasm/v0.1.0.tar.gz
 ```
 
 Then wire both modules in `build.zig`:

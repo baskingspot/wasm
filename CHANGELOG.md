@@ -5,6 +5,8 @@ All notable changes to wasm are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 
 - `Module.compile`, `Instance.spawn`, and `Instance.call` decode, validate, link, and run modules through typed values, results, imports, diagnostics, and named errors.
