@@ -44,7 +44,6 @@ const write_rights: u64 =
     abi.RIGHTS_FD_TELL |
     abi.RIGHTS_FD_ADVISE |
     abi.RIGHTS_FD_ALLOCATE |
-    abi.RIGHTS_FD_READDIR |
     abi.RIGHTS_FD_FDSTAT_SET_FLAGS |
     abi.RIGHTS_FD_FILESTAT_GET |
     abi.RIGHTS_FD_FILESTAT_SET_SIZE |
@@ -54,10 +53,8 @@ const write_rights: u64 =
     abi.RIGHTS_PATH_LINK_SOURCE |
     abi.RIGHTS_PATH_LINK_TARGET |
     abi.RIGHTS_PATH_OPEN |
-    abi.RIGHTS_PATH_READLINK |
     abi.RIGHTS_PATH_RENAME_SOURCE |
     abi.RIGHTS_PATH_RENAME_TARGET |
-    abi.RIGHTS_PATH_FILESTAT_GET |
     abi.RIGHTS_PATH_FILESTAT_SET_SIZE |
     abi.RIGHTS_PATH_FILESTAT_SET_TIMES |
     abi.RIGHTS_PATH_SYMLINK |
@@ -186,6 +183,9 @@ test "read-only and write-only preopens split rights" {
     try testing.expect(writer.hasRight(abi.RIGHTS_FD_WRITE));
     try testing.expect(writer.hasRight(abi.RIGHTS_PATH_UNLINK_FILE));
     try testing.expect(!writer.hasRight(abi.RIGHTS_FD_READ));
+    try testing.expect(!writer.hasRight(abi.RIGHTS_FD_READDIR));
+    try testing.expect(!writer.hasRight(abi.RIGHTS_PATH_READLINK));
+    try testing.expect(!writer.hasRight(abi.RIGHTS_PATH_FILESTAT_GET));
 
     const both: Fd = .preopen(2, .{ .read = true, .write = true });
     try testing.expect(both.hasRight(abi.RIGHTS_FD_READ));

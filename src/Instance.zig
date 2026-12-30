@@ -1107,6 +1107,11 @@ fn linkImports(self: *Instance, raw: *const RawModule, options: SpawnOptions) Sp
                     if (ftype.params.len > max_results or ftype.results.len > max_results) {
                         return linkFail(entry, diagnostics, error.ImportTypeMismatch);
                     }
+                    if (binding.func_type) |expected| {
+                        if (!expected.eql(ftype)) {
+                            return linkFail(entry, diagnostics, error.ImportTypeMismatch);
+                        }
+                    }
                     self.funcs[func_i] = .{ .host = .{
                         .function = function,
                         .context = binding.context,
@@ -3849,4 +3854,47 @@ test "a host function cannot reenter the instance that is running it" {
     try testing.expectEqual(@as(?FuncRef, own), direct);
 
     try testing.expectEqual(@as(i32, 7), (try inst.call("own", .{})).single().i32);
+}
+
+test "host import func_type rejects mismatched signatures at link time" {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try buildPairResultCaller(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+
+    const wrong_params = [_]Import{.{
+        .module = "env",
+        .name = "pair",
+        .func = &hostSetBoth,
+        .func_type = .{ .params = &.{.i32}, .results = &.{ .i32, .i32 } },
+    }};
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &module, .{ .imports = &wrong_params }),
+    );
+
+    const wrong_results = [_]Import{.{
+        .module = "env",
+        .name = "pair",
+        .func = &hostSetBoth,
+        .func_type = .{ .params = &.{}, .results = &.{.i32} },
+    }};
+    try testing.expectError(
+        error.ImportTypeMismatch,
+        Instance.spawn(gpa, &module, .{ .imports = &wrong_results }),
+    );
+
+    const exact = [_]Import{.{
+        .module = "env",
+        .name = "pair",
+        .func = &hostSetBoth,
+        .func_type = .{ .params = &.{}, .results = &.{ .i32, .i32 } },
+    }};
+    var inst: Instance = try .spawn(gpa, &module, .{ .imports = &exact });
+    defer inst.deinit();
+    const results = try inst.call("run", .{});
+    try testing.expectEqual(@as(i32, 1), results.get(0).i32);
+    try testing.expectEqual(@as(i32, 2), results.get(1).i32);
 }
