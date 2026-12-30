@@ -13,4 +13,4 @@ jobs:
       security-events: write
       contents: read
       actions: read
-    uses: baskingspot/gh-actions/.github/workflows/zizmor.yml@aaac88c6e515fef8f63e667605da5a8a2e18e9f4 # v0.14.1
+    uses: baskingspot/gh-actions/.github/workflows/zizmor.yml@115e0a5db9a97f30bc35e54b947faa8a28824180 # v0.18.0

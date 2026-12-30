@@ -1,0 +1,16 @@
+.{
+    .name = .wasm_guide,
+    .version = "0.0.0",
+    .fingerprint = 0x85dd522cec215d6f,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .wasm = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "root.zig",
+    },
+}
