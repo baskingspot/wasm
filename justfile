@@ -86,15 +86,15 @@ doc: api
 guide: api
     baskingspot-docs serve wasm
 
-# The shared theme reads one API document. The root supplies the public names;
-# the defining files supply members because docgen does not expand @This() aliases.
+# The shared theme reads one API document. docgen follows the root re-exports
+# through the file-struct @This() declarations, so one extraction per root is
+# enough.
 [private]
 api:
     docgen --root src/root.zig --title wasm --repo-url https://github.com/baskingspot/wasm --rev main --format json --out docs/data/core
-    for file in Call Decoder Global Import Instance Memory Module Table trap Validator Value; do docgen --root "src/$file.zig" --title wasm --repo-url https://github.com/baskingspot/wasm --rev main --format json --out "docs/data/definitions/$file" || exit; done
     docgen --root src/wasi/root.zig --title wasm --repo-url https://github.com/baskingspot/wasm --rev main --format json --out docs/data/wasi
-    jq -s -f docs/merge-api.jq docs/data/core/api.json docs/data/definitions/*/api.json docs/data/wasi/api.json > docs/data/api.json
-    rm -r docs/data/core docs/data/definitions docs/data/wasi
+    jq -s -f docs/merge-api.jq docs/data/core/api.json docs/data/wasi/api.json > docs/data/api.json
+    rm -r docs/data/core docs/data/wasi
 
 [doc("Deploy the rendered docs to Cloudflare as an assets-only Worker. Needs CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID when the token can see more than one account")]
 [group("docs")]

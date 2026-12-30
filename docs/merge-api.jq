@@ -1,56 +1,14 @@
-# docgen does not associate methods with a file-struct's @This() alias.
-# These files need their declarations qualified under the public file type.
-def owner:
-  {
-    "src/Call.zig": "Call",
-    "src/Global.zig": "Global",
-    "src/Import.zig": "Import",
-    "src/Instance.zig": "Instance",
-    "src/Memory.zig": "Memory",
-    "src/Module.zig": "Module",
-    "src/Table.zig": "Table"
-  }[.];
-
-# Keep declarations re-exported at the package root at depth 0. Qualify every
-# other declaration from an owner file, including its methods and nested types.
-def qualify($public; $owner):
-  . as $symbol
-  | ($symbol.fqn | split(".")[0]) as $top
-  | if ($public | index($top)) then
-      if $top == $owner then
-        $symbol | .kind = "struct" | .signature = ("pub const " + $owner + " = struct")
-      else
-        $symbol
-      end
-    elif $owner != null then
-      $symbol
-      | .fqn = ($owner + "." + .fqn)
-      | .parent = (
-          if .parent == null then $owner else $owner + "." + .parent end
-        )
-      | .depth += 1
-    else
-      empty
-    end;
-
+# docgen expands the public root re-exports through the file-struct @This()
+# declarations, so each extraction already carries its symbols at their final
+# fqn, parent, and depth.
 (map(select(.package.root == "src/root.zig"))) as $core_roots
 | (map(select(.package.root == "src/wasi/root.zig"))) as $wasi_roots
 | if ($core_roots | length) != 1 then error("expected one core API root") else . end
 | if ($wasi_roots | length) != 1 then error("expected one WASI API root") else . end
 | $core_roots[0] as $core
 | $wasi_roots[0] as $wasi
-| (map(select(
-    .package.root != "src/root.zig" and .package.root != "src/wasi/root.zig"
-  ))) as $definitions
 | ([$core.symbols[] | select(.depth == 0) | .fqn]) as $public
-| ([
-    $definitions[]
-    | . as $document
-    | ($document.package.root | owner) as $owner
-    | $document.symbols[]
-    | qualify($public; $owner)
-  ]) as $core_symbols
-| ($core_symbols + $wasi.symbols) as $symbols
+| ($core.symbols + $wasi.symbols) as $symbols
 
 # A duplicate fqn also duplicates the HTML id used by the theme. Check both so
 # a bad merge fails before Zola renders it.
@@ -89,5 +47,5 @@ def qualify($public; $owner):
 
 | $core
 | .symbols = $symbols
-| .diagnostics = ($core.diagnostics + [$definitions[].diagnostics[]] + $wasi.diagnostics)
+| .diagnostics = ($core.diagnostics + $wasi.diagnostics)
 | .module_docs += "\n\n" + $wasi.module_docs
