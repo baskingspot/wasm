@@ -146,9 +146,9 @@ fn leaveExecution() void {
 }
 
 fn freshInstanceId() u64 {
-    const id = next_instance_id.fetchAdd(1, .monotonic);
-    if (id == 0) @panic("wasm instance ID space exhausted");
-    return id;
+    const fresh = next_instance_id.fetchAdd(1, .monotonic);
+    if (fresh == 0) @panic("wasm instance ID space exhausted");
+    return fresh;
 }
 
 fn registerCore(core: *Core) void {
@@ -1961,8 +1961,8 @@ const TestWasm = struct {
         self.raw(text);
     }
 
-    fn section(self: *TestWasm, id: u8, payload: []const u8) void {
-        self.byte(id);
+    fn section(self: *TestWasm, section_id: u8, payload: []const u8) void {
+        self.byte(section_id);
         self.leb(@intCast(payload.len));
         self.raw(payload);
     }
