@@ -11,6 +11,7 @@ const assert = std.debug.assert;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
+const builtin = @import("builtin");
 
 const wasm = @import("wasm");
 const Call = wasm.Call;
@@ -658,6 +659,7 @@ fn pathOpen(call: *Call) Trap!void {
         .fdflags = @truncate(argU32(call, 7)),
         .follow = argU32(call, 1) & abi.LOOKUPFLAGS_SYMLINK_FOLLOW != 0,
     };
+    checkGuest(mem, argU32(call, 8), 4) catch |err| return fail(call, err);
     var entry = openEntry(self, io, dir_fd, dir_entry, path, request) catch |err| {
         return fail(call, err);
     };
@@ -665,8 +667,10 @@ fn pathOpen(call: *Call) Trap!void {
         entry.close(io);
         return fail(call, err);
     };
-    errdefer _ = self.caps.closeFd(new_fd);
-    writeU32(mem, argU32(call, 8), new_fd) catch |err| return fail(call, err);
+    writeU32(mem, argU32(call, 8), new_fd) catch |err| {
+        _ = self.caps.closeFd(new_fd);
+        return fail(call, err);
+    };
     return returnErrno(call, .SUCCESS);
 }
 
@@ -1108,8 +1112,15 @@ fn resolvePath(
 
 /// Validates a guest-supplied or symlink-target path: non-empty, relative, no
 /// `..` components, no embedded NUL. Trailing slashes are trimmed while
-/// recording `trailing_slash` so callers enforce directory semantics.
+/// recording `trailing_slash` so callers enforce directory semantics. Windows
+/// hosts return `UnsupportedOperation` for guest filesystem paths.
 fn validatePathBytes(raw: []const u8) !GuestPath {
+    return validatePathBytesOnHost(raw, builtin.os.tag);
+}
+
+fn validatePathBytesOnHost(raw: []const u8, comptime host_os: std.Target.Os.Tag) !GuestPath {
+    // Zig's Windows conversion has unresolved device-name and trailing-dot semantics.
+    if (host_os == .windows) return error.UnsupportedOperation;
     if (raw.len == 0) return error.FileNotFound;
     if (raw[0] == '/' or raw[0] == '\\') return error.NotCapable;
     const trailing_slash = raw[raw.len - 1] == '/';
@@ -1723,6 +1734,8 @@ fn doDeleteDir(self: *Preview1, io: Io, fd: u32, path: GuestPath) !void {
     var leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var resolved = try resolvePath(self, io, fd, path, false, &leaf_storage);
     defer resolved.deinit(io);
+    // Zig treats the kernel's EINVAL for a final dot component as a host bug.
+    if (std.mem.eql(u8, resolved.leaf, ".")) return error.Inval;
     try resolved.parent.dir.deleteDir(io, resolved.leaf);
 }
 
@@ -1753,11 +1766,16 @@ fn doRename(
     var new_leaf_storage: [Io.Dir.max_name_bytes]u8 = undefined;
     var new_resolved = try resolvePath(self, io, new_fd, new_path, false, &new_leaf_storage);
     defer new_resolved.deinit(io);
+    const old_stat = try old_resolved.parent.dir.statFile(io, old_resolved.leaf, .{
+        .follow_symlinks = false,
+    });
     if (old_resolved.trailing_slash or new_resolved.trailing_slash) {
-        const stat = try old_resolved.parent.dir.statFile(io, old_resolved.leaf, .{
-            .follow_symlinks = false,
-        });
-        if (stat.kind != .directory) return error.NotDir;
+        if (old_stat.kind != .directory) return error.NotDir;
+    }
+    if (old_stat.kind == .directory) {
+        if (std.mem.eql(u8, old_resolved.leaf, ".")) return error.Inval;
+        if (std.mem.eql(u8, new_resolved.leaf, ".")) return error.Inval;
+        try checkRenameDescendant(io, &old_resolved, &new_resolved);
     }
     try old_resolved.parent.dir.rename(
         old_resolved.leaf,
@@ -1765,6 +1783,49 @@ fn doRename(
         new_resolved.leaf,
         io,
     );
+}
+
+fn checkRenameDescendant(
+    io: Io,
+    old_resolved: *const Resolved,
+    new_resolved: *const Resolved,
+) !void {
+    var source_storage: [Io.Dir.max_path_bytes]u8 = undefined;
+    // Uncertain ancestry fails closed because std maps a descendant EINVAL to errnoBug.
+    const source_len = old_resolved.parent.dir.realPathFile(
+        io,
+        old_resolved.leaf,
+        &source_storage,
+    ) catch |err| {
+        if (err == error.Canceled) return err;
+        return error.UnsupportedOperation;
+    };
+    var parent_storage: [Io.Dir.max_path_bytes]u8 = undefined;
+    const parent_len = new_resolved.parent.dir.realPath(io, &parent_storage) catch |err| {
+        if (err == error.Canceled) return err;
+        return error.UnsupportedOperation;
+    };
+    const source = source_storage[0..source_len];
+    const parent = parent_storage[0..parent_len];
+    if (std.mem.eql(u8, source, parent)) return error.Inval;
+    if (pathIsDescendant(source, parent)) return error.Inval;
+}
+
+fn pathIsDescendant(ancestor: []const u8, descendant: []const u8) bool {
+    var ancestor_parts = std.mem.splitScalar(u8, ancestor, '/');
+    var descendant_parts = std.mem.splitScalar(u8, descendant, '/');
+    while (nextPathComponent(&ancestor_parts)) |ancestor_component| {
+        const descendant_component = nextPathComponent(&descendant_parts) orelse return false;
+        if (!std.mem.eql(u8, ancestor_component, descendant_component)) return false;
+    }
+    return nextPathComponent(&descendant_parts) != null;
+}
+
+fn nextPathComponent(parts: anytype) ?[]const u8 {
+    while (parts.next()) |part| {
+        if (part.len != 0 and !std.mem.eql(u8, part, ".")) return part;
+    }
+    return null;
 }
 
 fn doSymlink(
@@ -2422,6 +2483,31 @@ test "resolveGuest rejects escapes and absolute paths" {
     try testing.expect(slashed.trailing_slash);
 }
 
+test "Windows guest path operations fail closed" {
+    try testing.expectError(
+        error.UnsupportedOperation,
+        validatePathBytesOnHost("dir/file", .windows),
+    );
+    try testing.expectError(
+        error.UnsupportedOperation,
+        validatePathBytesOnHost("dir\\..\\outside", .windows),
+    );
+
+    const posix = try validatePathBytesOnHost("dir\\file", .linux);
+    try testing.expectEqualStrings("dir\\file", posix.path);
+    try testing.expectEqual(abi.Errno.OPNOTSUPP, errnoFor(error.UnsupportedOperation));
+}
+
+test "pathIsDescendant compares significant components only" {
+    try testing.expect(pathIsDescendant("dir", "dir/child"));
+    try testing.expect(pathIsDescendant("./dir", "dir/./child"));
+    try testing.expect(pathIsDescendant("dir//child", "dir/child/grandchild"));
+    try testing.expect(pathIsDescendant("/tmp/dir", "/tmp/dir/child"));
+    try testing.expect(!pathIsDescendant("dir", "dir"));
+    try testing.expect(!pathIsDescendant("dir", "directory/child"));
+    try testing.expect(!pathIsDescendant("dir/child", "dir"));
+}
+
 test "path_open writes and reads through a preopen" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2953,8 +3039,7 @@ test "wasi handlers trap HostTrap instead of panicking on mismatched Call" {
     try testing.expectError(error.HostTrap, proc_exit.func.?(&exit_call));
 }
 
-test "path_open closes host fds on allocFd quota, OOB result, and splitParent errors" {
-    const builtin = @import("builtin");
+test "path_open validates output and cleans up host descriptors" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2977,12 +3062,14 @@ test "path_open closes host fds on allocFd quota, OOB result, and splitParent er
     const expected_fd = before_file.handle;
     before_file.close(io);
 
-    // OOB out-fd pointer triggers errdefer closeFd.
+    // An invalid output pointer is rejected before a host file or descriptor is acquired.
+    const fd_count_before_oob = caps.fds.items.len;
     const oob_open = [_]u64{ 3, 0, 0, 10, 0, abi.RIGHTS_FD_READ, 0, 0, 0x1_0000 };
     try testing.expectError(
         error.MemoryOutOfBounds,
         invoke(table, "path_open", &oob_open, &memory, @ptrCast(&preview)),
     );
+    try testing.expectEqual(fd_count_before_oob, caps.fds.items.len);
 
     // Missing intermediate directory exercises splitParent error cleanup.
     const missing_open = [_]u64{ 3, 0, 32, 22, 0, abi.RIGHTS_FD_READ, 0, 0, 64 };
@@ -3010,6 +3097,138 @@ test "path_open closes host fds on allocFd quota, OOB result, and splitParent er
         defer after_file.close(io);
         try testing.expectEqual(expected_fd, after_file.handle);
     }
+}
+
+test "invalid directory removal and descendant rename return INVAL" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dir", .default_dir);
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    try memory.write(0, ".");
+    try memory.write(16, "dir/.");
+    try memory.write(32, "dir");
+    try memory.write(48, "dir/child");
+    try memory.write(64, "other");
+
+    const remove_root = [_]u64{ 3, 0, 1 };
+    try expectErrno(
+        try invoke(table, "path_remove_directory", &remove_root, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+    const remove_dot = [_]u64{ 3, 16, 5 };
+    try expectErrno(
+        try invoke(table, "path_remove_directory", &remove_dot, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+    const rename_into_child = [_]u64{ 3, 32, 3, 3, 48, 9 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_into_child, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+    const rename_to_dot = [_]u64{ 3, 32, 3, 3, 16, 5 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_to_dot, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+    const rename_from_dot = [_]u64{ 3, 16, 5, 3, 64, 5 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_from_dot, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+    const rename_noop = [_]u64{ 3, 32, 3, 3, 32, 3 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_noop, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+
+    const stat = try tmp.dir.statFile(io, "dir", .{ .follow_symlinks = false });
+    try testing.expectEqual(Io.File.Kind.directory, stat.kind);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "dir/child", .{ .follow_symlinks = false }),
+    );
+}
+
+test "descendant rename rejects an aliased directory descriptor" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dir", .default_dir);
+    try tmp.dir.createDir(io, "dir/sub", .default_dir);
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    try memory.write(0, "dir");
+    try memory.write(16, "dir/sub");
+    try memory.write(32, "child");
+    const open_sub = [_]u64{
+        3, 0, 16, 7, abi.OFLAGS_DIRECTORY, abi.RIGHTS_PATH_RENAME_TARGET, 0, 0, 48,
+    };
+    try expectErrno(
+        try invoke(table, "path_open", &open_sub, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+    const sub_fd = abi.readU32(try memory.read(48, 4));
+    const rename_through_alias = [_]u64{ 3, 0, 3, sub_fd, 32, 5 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_through_alias, &memory, @ptrCast(&preview)),
+        .INVAL,
+    );
+
+    const stat = try tmp.dir.statFile(io, "dir/sub", .{ .follow_symlinks = false });
+    try testing.expectEqual(Io.File.Kind.directory, stat.kind);
+}
+
+test "directory rename succeeds into a shared-prefix destination" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "dir", .default_dir);
+    try tmp.dir.createDir(io, "directory", .default_dir);
+    var path_buf: [256]u8 = undefined;
+    const preopen_path = try std.mem.print(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+
+    var caps: Capabilities = try .initIo(testing.allocator, io);
+    defer caps.deinit();
+    try caps.addPreopen(preopen_path, .{ .read = true, .write = true });
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    var preview: Preview1 = .init(&caps);
+    const table = preview.imports();
+
+    try memory.write(0, "dir");
+    try memory.write(16, "directory/child");
+    const rename_args = [_]u64{ 3, 0, 3, 3, 16, 15 };
+    try expectErrno(
+        try invoke(table, "path_rename", &rename_args, &memory, @ptrCast(&preview)),
+        .SUCCESS,
+    );
+
+    const stat = try tmp.dir.statFile(io, "directory/child", .{ .follow_symlinks = false });
+    try testing.expectEqual(Io.File.Kind.directory, stat.kind);
+    try testing.expectError(
+        error.FileNotFound,
+        tmp.dir.statFile(io, "dir", .{ .follow_symlinks = false }),
+    );
 }
 
 test "fd_readdir fills buffer on partial dirent header and paginates to EOF" {
