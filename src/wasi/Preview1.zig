@@ -285,13 +285,16 @@ fn fdPread(call: *Call) Trap!void {
     const mem = call.memory() orelse return returnErrno(call, .FAULT);
     const io = self.caps.io orelse return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
-    if (!entry.hasRight(abi.RIGHTS_FD_READ | abi.RIGHTS_FD_SEEK)) {
-        return returnErrno(call, .NOTCAPABLE);
+    if (!entry.hasRight(abi.RIGHTS_FD_READ)) return returnErrno(call, .NOTCAPABLE);
+    switch (entry.kind) {
+        .stdio => return returnErrno(call, .SPIPE),
+        else => {},
     }
+    if (!entry.hasRight(abi.RIGHTS_FD_SEEK)) return returnErrno(call, .NOTCAPABLE);
     const file = switch (entry.kind) {
         .file => |f| f,
         .dir, .preopen => return returnErrno(call, .ISDIR),
-        .stdio => return returnErrno(call, .SPIPE),
+        .stdio => unreachable,
     };
     const total = preadInto(
         mem,
@@ -299,12 +302,12 @@ fn fdPread(call: *Call) Trap!void {
         io,
         argU32(call, 1),
         argU32(call, 2),
+        std.math.maxInt(u32),
         argU64(call, 3),
     ) catch |err| {
         return fail(call, err);
     };
-    const count = std.math.cast(u32, total) orelse return returnErrno(call, .OVERFLOW);
-    writeU32(mem, argU32(call, 4), count) catch |err| return fail(call, err);
+    writeU32(mem, argU32(call, 4), total) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
 }
 
@@ -313,13 +316,16 @@ fn fdPwrite(call: *Call) Trap!void {
     const mem = call.memory() orelse return returnErrno(call, .FAULT);
     const io = self.caps.io orelse return returnErrno(call, .NOSYS);
     const entry = self.caps.fdAt(argU32(call, 0)) orelse return returnErrno(call, .BADF);
-    if (!entry.hasRight(abi.RIGHTS_FD_WRITE | abi.RIGHTS_FD_SEEK)) {
-        return returnErrno(call, .NOTCAPABLE);
+    if (!entry.hasRight(abi.RIGHTS_FD_WRITE)) return returnErrno(call, .NOTCAPABLE);
+    switch (entry.kind) {
+        .stdio => return returnErrno(call, .SPIPE),
+        else => {},
     }
+    if (!entry.hasRight(abi.RIGHTS_FD_SEEK)) return returnErrno(call, .NOTCAPABLE);
     const file = switch (entry.kind) {
         .file => |f| f,
         .dir, .preopen => return returnErrno(call, .ISDIR),
-        .stdio => return returnErrno(call, .SPIPE),
+        .stdio => unreachable,
     };
     const total = pwriteFrom(
         mem,
@@ -327,12 +333,12 @@ fn fdPwrite(call: *Call) Trap!void {
         io,
         argU32(call, 1),
         argU32(call, 2),
+        std.math.maxInt(u32),
         argU64(call, 3),
     ) catch |err| {
         return fail(call, err);
     };
-    const count = std.math.cast(u32, total) orelse return returnErrno(call, .OVERFLOW);
-    writeU32(mem, argU32(call, 4), count) catch |err| return fail(call, err);
+    writeU32(mem, argU32(call, 4), total) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
 }
 
@@ -345,8 +351,7 @@ fn fdRead(call: *Call) Trap!void {
     const total = doFdRead(entry, mem, io, argU32(call, 1), argU32(call, 2)) catch |err| {
         return fail(call, err);
     };
-    const count = std.math.cast(u32, total) orelse return returnErrno(call, .OVERFLOW);
-    writeU32(mem, argU32(call, 3), count) catch |err| return fail(call, err);
+    writeU32(mem, argU32(call, 3), total) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
 }
 
@@ -359,8 +364,7 @@ fn fdWrite(call: *Call) Trap!void {
     const total = doFdWrite(entry, mem, io, argU32(call, 1), argU32(call, 2)) catch |err| {
         return fail(call, err);
     };
-    const count = std.math.cast(u32, total) orelse return returnErrno(call, .OVERFLOW);
-    writeU32(mem, argU32(call, 3), count) catch |err| return fail(call, err);
+    writeU32(mem, argU32(call, 3), total) catch |err| return fail(call, err);
     return returnErrno(call, .SUCCESS);
 }
 
@@ -1135,23 +1139,31 @@ fn allocateTo(file: Io.File, io: Io, end: u64) !void {
     if (end > size) try file.setLength(io, end);
 }
 
+// The preview1 `size` result bounds every aggregate vectored-I/O count.
+// Reaching that bound is a successful short operation, so later vectors stay untouched.
 fn preadInto(
     mem: *Memory,
     file: Io.File,
     io: Io,
     iovs_ptr: u32,
     count: u32,
+    max_total: u32,
     start: u64,
-) !u64 {
-    var total: u64 = 0;
+) !u32 {
+    if (start > std.math.maxInt(i64)) return error.Inval;
+    var total: u32 = 0;
     var index: u32 = 0;
     while (index < count) : (index += 1) {
+        if (total == max_total) break;
         const vec = abi.decodeIovec(try iovecBytes(mem, iovs_ptr, index));
         if (vec.len == 0) continue;
-        const dest = try mutableBytes(mem, vec.ptr, vec.len);
+        const len = @min(vec.len, max_total - total);
+        const dest = try mutableBytes(mem, vec.ptr, len);
         const offset = std.math.add(u64, start, total) catch return error.Inval;
+        if (offset > std.math.maxInt(i64)) return error.Inval;
         const n = try file.readPositional(io, &.{dest}, offset);
-        total += n;
+        const read_count: u32 = @intCast(n);
+        total += read_count;
         if (n < dest.len) break;
     }
     return total;
@@ -1163,21 +1175,23 @@ fn readStreamInto(
     io: Io,
     iovs_ptr: u32,
     count: u32,
-) !u64 {
-    var total: u64 = 0;
+    max_total: u32,
+) !u32 {
     var index: u32 = 0;
     while (index < count) : (index += 1) {
+        if (max_total == 0) return 0;
         const vec = abi.decodeIovec(try iovecBytes(mem, iovs_ptr, index));
         if (vec.len == 0) continue;
-        const dest = try mutableBytes(mem, vec.ptr, vec.len);
+        const len = @min(vec.len, max_total);
+        const dest = try mutableBytes(mem, vec.ptr, len);
         const n = file.readStreaming(io, &.{dest}) catch |err| switch (err) {
-            error.EndOfStream => break,
+            error.EndOfStream => return 0,
             else => return err,
         };
-        total += n;
-        if (n < dest.len) break;
+        // A full vector still completes a short read and must not block on another vector.
+        return @intCast(n);
     }
-    return total;
+    return 0;
 }
 
 fn pwriteFrom(
@@ -1186,21 +1200,27 @@ fn pwriteFrom(
     io: Io,
     iovs_ptr: u32,
     count: u32,
+    max_total: u32,
     start: u64,
-) !u64 {
-    var total: u64 = 0;
+) !u32 {
+    if (start > std.math.maxInt(i64)) return error.Inval;
+    var total: u32 = 0;
     var index: u32 = 0;
     while (index < count) : (index += 1) {
+        if (total == max_total) break;
         const vec = abi.decodeCiovec(try iovecBytes(mem, iovs_ptr, index));
         if (vec.len == 0) continue;
-        const bytes = try mem.read(vec.ptr, vec.len);
+        const len = @min(vec.len, max_total - total);
+        const bytes = try mem.read(vec.ptr, len);
         var written: usize = 0;
         while (written < bytes.len) {
             const offset = std.math.add(u64, start, total) catch return error.FileTooBig;
+            if (offset > std.math.maxInt(i64)) return error.Inval;
             const n = try file.writePositional(io, &.{bytes[written..]}, offset);
             if (n == 0) return error.InputOutput;
             written += n;
-            total += n;
+            const write_count: u32 = @intCast(n);
+            total += write_count;
         }
     }
     return total;
@@ -1212,53 +1232,94 @@ fn writeStreamFrom(
     io: Io,
     iovs_ptr: u32,
     count: u32,
-) !u64 {
-    var total: u64 = 0;
+    max_total: u32,
+) !u32 {
+    var total: u32 = 0;
     var index: u32 = 0;
     while (index < count) : (index += 1) {
+        if (total == max_total) break;
         const vec = abi.decodeCiovec(try iovecBytes(mem, iovs_ptr, index));
         if (vec.len == 0) continue;
-        const bytes = try mem.read(vec.ptr, vec.len);
+        const len = @min(vec.len, max_total - total);
+        const bytes = try mem.read(vec.ptr, len);
         var written: usize = 0;
         while (written < bytes.len) {
             const n = try file.writeStreaming(io, &.{}, &.{bytes[written..]}, 1);
             if (n == 0) return error.InputOutput;
             written += n;
-            total += n;
+            const write_count: u32 = @intCast(n);
+            total += write_count;
         }
     }
     return total;
 }
 
-fn doFdRead(entry: *Fd, mem: *Memory, io: Io, iovs_ptr: u32, count: u32) !u64 {
+fn doFdRead(entry: *Fd, mem: *Memory, io: Io, iovs_ptr: u32, count: u32) !u32 {
     return switch (entry.kind) {
         .file => |file| blk: {
-            const total = try preadInto(mem, file, io, iovs_ptr, count, entry.offset);
+            const total = try preadInto(
+                mem,
+                file,
+                io,
+                iovs_ptr,
+                count,
+                std.math.maxInt(u32),
+                entry.offset,
+            );
             entry.offset += total;
             break :blk total;
         },
         .stdio => |which| switch (which) {
-            .stdin => readStreamInto(mem, Io.File.stdin(), io, iovs_ptr, count),
+            .stdin => readStreamInto(
+                mem,
+                Io.File.stdin(),
+                io,
+                iovs_ptr,
+                count,
+                std.math.maxInt(u32),
+            ),
             else => error.BadFd,
         },
         .dir, .preopen => error.IsDir,
     };
 }
 
-fn doFdWrite(entry: *Fd, mem: *Memory, io: Io, iovs_ptr: u32, count: u32) !u64 {
+fn doFdWrite(entry: *Fd, mem: *Memory, io: Io, iovs_ptr: u32, count: u32) !u32 {
     return switch (entry.kind) {
         .file => |file| blk: {
             const base = if (entry.flags & abi.FDFLAGS_APPEND != 0)
                 try file.length(io)
             else
                 entry.offset;
-            const total = try pwriteFrom(mem, file, io, iovs_ptr, count, base);
+            const total = try pwriteFrom(
+                mem,
+                file,
+                io,
+                iovs_ptr,
+                count,
+                std.math.maxInt(u32),
+                base,
+            );
             entry.offset = base + total;
             break :blk total;
         },
         .stdio => |which| switch (which) {
-            .stdout => writeStreamFrom(mem, Io.File.stdout(), io, iovs_ptr, count),
-            .stderr => writeStreamFrom(mem, Io.File.stderr(), io, iovs_ptr, count),
+            .stdout => writeStreamFrom(
+                mem,
+                Io.File.stdout(),
+                io,
+                iovs_ptr,
+                count,
+                std.math.maxInt(u32),
+            ),
+            .stderr => writeStreamFrom(
+                mem,
+                Io.File.stderr(),
+                io,
+                iovs_ptr,
+                count,
+                std.math.maxInt(u32),
+            ),
             .stdin => error.BadFd,
         },
         .dir, .preopen => error.IsDir,
@@ -1914,6 +1975,105 @@ fn invoke(
 
 fn expectErrno(actual: i32, expected: abi.Errno) !void {
     try testing.expectEqual(@as(i32, @intCast(@backingInt(expected))), actual);
+}
+
+fn writeOverlappingIovs(mem: *Memory) !void {
+    const vectors = [_]abi.Iovec{
+        .{ .ptr = 128, .len = 4 },
+        .{ .ptr = 128, .len = 4 },
+        .{ .ptr = 160, .len = 4 },
+    };
+    for (vectors, 0..) |vec, index| {
+        var bytes: [8]u8 = undefined;
+        abi.encodeIovec(&bytes, vec);
+        const at: u32 = @intCast(index * bytes.len);
+        try mem.write(at, &bytes);
+    }
+}
+
+test "vectored reads preserve partial progress at the count limit" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "input", .data = "abcdefghijkl" });
+    const file = try tmp.dir.openFile(io, "input", .{});
+    defer file.close(io);
+
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    try writeOverlappingIovs(&memory);
+    try memory.write(128, "........");
+    try memory.write(160, "keep");
+
+    const positional = try preadInto(&memory, file, io, 0, 3, 6, 0);
+    try testing.expectEqual(@as(u32, 6), positional);
+    try testing.expectEqualStrings("efcd", try memory.read(128, 4));
+    try testing.expectEqualStrings("keep", try memory.read(160, 4));
+
+    try memory.write(128, "........");
+    try memory.write(160, "keep");
+    const streaming = try readStreamInto(&memory, file, io, 0, 3, 6);
+    try testing.expectEqual(@as(u32, 4), streaming);
+    try testing.expectEqualStrings("abcd", try memory.read(128, 4));
+    try testing.expectEqualStrings("keep", try memory.read(160, 4));
+}
+
+test "vectored writes preserve partial progress at the count limit" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "output", .data = "" });
+    const file = try tmp.dir.openFile(io, "output", .{ .mode = .read_write });
+    defer file.close(io);
+
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    try writeOverlappingIovs(&memory);
+    try memory.write(128, "abcdefgh");
+    try memory.write(160, "ijkl");
+
+    const positional = try pwriteFrom(&memory, file, io, 0, 3, 6, 0);
+    try testing.expectEqual(@as(u32, 6), positional);
+    var positional_bytes: [6]u8 = undefined;
+    const positional_read = try file.readPositional(io, &.{&positional_bytes}, 0);
+    try testing.expectEqual(positional_bytes.len, positional_read);
+    try testing.expectEqualStrings("abcdab", &positional_bytes);
+
+    try file.setLength(io, 0);
+    const streaming = try writeStreamFrom(&memory, file, io, 0, 3, 6);
+    try testing.expectEqual(@as(u32, 6), streaming);
+    var streaming_bytes: [6]u8 = undefined;
+    const streaming_read = try file.readPositional(io, &.{&streaming_bytes}, 0);
+    try testing.expectEqual(streaming_bytes.len, streaming_read);
+    try testing.expectEqualStrings("abcdab", &streaming_bytes);
+}
+
+test "positional vectored I/O rejects unrepresentable host offsets before side effects" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "data", .data = "abcd" });
+    const file = try tmp.dir.openFile(io, "data", .{ .mode = .read_write });
+    defer file.close(io);
+
+    var memory: Memory = try .init(testing.allocator, 1, 1);
+    defer memory.deinit();
+    try writeOverlappingIovs(&memory);
+    try memory.write(128, "keep");
+    const invalid_offset: u64 = @as(u64, 1) << 63;
+    try testing.expectError(
+        error.Inval,
+        preadInto(&memory, file, io, 0, 1, 6, invalid_offset),
+    );
+    try testing.expectError(
+        error.Inval,
+        pwriteFrom(&memory, file, io, 0, 1, 6, invalid_offset),
+    );
+    try testing.expectEqualStrings("keep", try memory.read(128, 4));
+    var file_bytes: [4]u8 = undefined;
+    const file_read = try file.readPositional(io, &.{&file_bytes}, 0);
+    try testing.expectEqual(file_bytes.len, file_read);
+    try testing.expectEqualStrings("abcd", &file_bytes);
 }
 
 test "import table exposes all 45 preview1 functions" {
@@ -2978,10 +3138,25 @@ test "fd_pread, fd_pwrite, fd_seek, fd_tell, and path_open enforce preview1 righ
         .SUCCESS,
     );
 
-    // fd_pread on stdin lacks FD_SEEK -> NOTCAPABLE; on dir fd -> ISDIR.
+    // Positional stdio returns SPIPE before the FD_SEEK check; dirs return ISDIR.
     const pread_stdin = [_]u64{ 0, 80, 1, 0, 96 };
     try expectErrno(
         try invoke(table, "fd_pread", &pread_stdin, &memory, @ptrCast(&preview)),
+        .SPIPE,
+    );
+    const pwrite_stdout = [_]u64{ 1, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pwrite", &pwrite_stdout, &memory, @ptrCast(&preview)),
+        .SPIPE,
+    );
+    const pread_stdout = [_]u64{ 1, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pread", &pread_stdout, &memory, @ptrCast(&preview)),
+        .NOTCAPABLE,
+    );
+    const pwrite_stdin = [_]u64{ 0, 80, 1, 0, 96 };
+    try expectErrno(
+        try invoke(table, "fd_pwrite", &pwrite_stdin, &memory, @ptrCast(&preview)),
         .NOTCAPABLE,
     );
     const pread_dir = [_]u64{ 3, 80, 1, 0, 96 };
