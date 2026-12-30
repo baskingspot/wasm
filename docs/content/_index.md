@@ -36,7 +36,7 @@ exe.root_module.addImport("wasm", wasm.module("wasm"));
 exe.root_module.addImport("wasm-wasi", wasm.module("wasm-wasi"));
 ```
 
-wasm builds with Zig 0.17.1 or later in the 0.17 series. `wasm-wasi` is tested on Linux hosts, and Windows host support is not claimed.
+`wasm-wasi` is tested on Linux hosts, and Windows host support is not claimed. wasm builds with Zig 0.17.1 or later in the 0.17 series.
 
 ## Import it
 

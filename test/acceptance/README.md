@@ -26,7 +26,9 @@ cache, never the repo.
     `--max-values`/`--max-table-elements` limits (defaults 100,000,000 /
     4096 / 512 / 65536 / 65536), and calls `_start`. Exit status comes from
     `proc_exit` (`exitCode`), a normal return is 0, and a trap prints
-    `trap: <Name> (function <idx>, offset <off>)` to stderr and exits 1.
+    `trap: <Name> (function <idx>, offset <off>)` to stderr and exits 1; a
+    named function adds `(<name>)` after the index, and another instance
+    prints `(instance <id>, function <idx>, offset <off>)`.
   - `run call [flags] <module.wasm> <export> [-- args...]` binds one host
     import, `env.log(i32, i32) -> void`, which reads the guest bytes and
     prints `[guest] <bytes>\n` to stdout, then calls `<export>` with parsed

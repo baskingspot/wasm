@@ -45,14 +45,19 @@ Flags:
 `run` sets guest argv to `[basename(module.wasm), ...guest args]` and calls
 `_start`; the exit status is the guest's `proc_exit` code, a normal return is
 0, and a trap prints `trap: <Name> (function <idx>, offset <off>)` to stderr
-and exits 1. `call` binds `env.log` to print `[guest] <bytes>` to stdout, then
-prints the results as `result: <valtype> <value>` (or `result[i]: ...` when
-there are several). Usage errors print the usage text to stderr and exit 2.
+and exits 1. When `Module.functionName` has a name for the function, the trap
+adds `(<name>)` after the index. A trap in another instance prints
+`trap: <Name> (instance <id>, function <idx>, offset <off>)`.
+
+`call` binds `env.log` to print `[guest] <bytes>` to stdout, then prints each
+result as `result: <valtype> <value>` when there is one result or
+`result[i]: <valtype> <value>` when there are several, and prints no result
+line for a void export. Usage errors print the usage text to stderr and exit 2.
 
 ## Demo beats
 
-Each beat prints `== <label>: <title>`, the command, the child output, and
-`PASS <label>: <title>`; the run ends with `demo: 5/5 passed`.
+Each beat prints `== <label>: <title>`, then `$ <command>`, the child output,
+and `PASS <label>: <title>`; the run ends with `demo: 5/5 passed`.
 
 | Beat | Command                                                                    | Expected output                                                                                          |
 | ---- | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |

@@ -914,17 +914,24 @@ embedder reads `exitCode()`.
   plus 214 file-skipped files; 0 failed files. `just wast
   test/testsuite/i32.wast`, `just wast -- test/testsuite/i32.wast`, and
   `zig build wast -- test/testsuite/i32.wast` all run the selected file.
-- Zig acceptance: `test/acceptance/` holds two `wasm32-wasi` sources (hello
-  world; args + env + preopen file + stdout) and one freestanding module with
-  exported functions and zero imports, plus `check.zig` (comparison against
-  native builds). The host runner is the showcase CLI `examples/run.zig` built
-  with the `wasm`, `wasm-wasi`, and `cli` modules (the earlier
-  `test/acceptance/run_wasm.zig` is removed); `check.zig` takes six artifact
-  paths: `hello_native`, `args_env_file_native`, `hello_wasm`,
-  `args_env_file_wasm`, `freestanding_wasm`, and `run`.
-  `zig build acceptance` cross-compiles guests with `wasm32-wasi`/
-  `wasm32-freestanding` at `lime1` `-O ReleaseSmall`, builds the native
-  counterparts, runs all of them, and prints `acceptance: 3/3 passed`.
+- Zig acceptance: `test/acceptance/` holds three `wasm32-wasi` sources
+  (`hello.zig`: hello world; `args_env_file.zig`: args + env + preopen file +
+  stdout; `stdio.zig`: stdin/stdout through `File.Reader.init` and
+  `File.Writer.init`, with `echo` and multi-iovec `vectors` modes) and one
+  freestanding module with exported functions and zero imports, plus
+  `check.zig` (comparison against native builds). The host runner is the
+  showcase CLI `examples/run.zig` built with the `wasm`, `wasm-wasi`, and
+  `cli` modules (the earlier `test/acceptance/run_wasm.zig` is removed);
+  `check.zig` takes eight artifact paths: `hello_native`,
+  `args_env_file_native`, `stdio_native`, `hello_wasm`, `args_env_file_wasm`,
+  `stdio_wasm`, `freestanding_wasm`, and `run`. `check.zig` runs hello and
+  args_env_file with sandboxed preopens, runs stdio cases with a stdin pipe
+  and a 5-second read timeout (`stdio_echo` closes stdin; `stdin_vectors`
+  writes 3 bytes into the first iovec and keeps stdin open), and exercises
+  the freestanding exports directly. `zig build acceptance` cross-compiles
+  guests with `wasm32-wasi`/`wasm32-freestanding` at `lime1`
+  `-O ReleaseSmall`, builds the native counterparts, runs all of them, and
+  prints `acceptance: 5/5 passed`.
 - Showcase CLI and demo: `examples/run.zig` is a `wasm-run` CLI with two
   subcommands. `run` opens a `wasm32-wasi` command module with
   `Capabilities.initIo`, guest argv `[basename(module), ...guest args]`, guest
@@ -934,8 +941,10 @@ embedder reads `exitCode()`.
   `--max-table-elements` limits (defaults 100,000,000 / 4096 / 512 / 65536 /
   65536), then calls `_start`; `proc_exit` sets the exit status, a normal
   return is 0, and a trap prints `trap: <Name> (function <idx>, offset <off>)`
-  to stderr and exits 1. `call` binds one host import, `env.log(i32, i32) ->
-  void` (prints `[guest] <bytes>` to stdout), calls the named export with
+  to stderr and exits 1. A named function adds `(<name>)` after the index; a
+  trap in another instance prints `instance <id>` before the function index.
+  `call` binds one host import, `env.log(i32, i32) -> void` (prints
+  `[guest] <bytes>` to stdout), calls the named export with
   parsed i32/i64/f32/f64 arguments, and prints `result: <valtype> <value>` (or
   `result[i]: ...`). Usage errors print usage to stderr and exit 2.
   `examples/plugin.zig` is the `wasm32-freestanding` guest (`env.log` import;
@@ -1020,10 +1029,10 @@ would panic on the first configure pass.
 - `wast`: builds `test/wast/main.zig` against the shared `wasm` module, runs it
   with cwd at the repo root and passthrough args (`zig build wast -- <paths>`,
   `just wast <paths>`).
-- `acceptance`: builds the three `test/acceptance/` guests for wasm targets
-  and the two WASI guests natively, builds `run` (`examples/run.zig` against
+- `acceptance`: builds the four `test/acceptance/` guests for wasm targets
+  and the three WASI guests natively, builds `run` (`examples/run.zig` against
   the `wasm`, `wasm-wasi`, and `cli` modules) and `check`, and runs `check`
-  with all six artifact paths (`run` among them). The showcase guests
+  with all eight artifact paths (`run` among them). The showcase guests
   `examples/escape.zig` and `examples/plugin.zig` are built by the same
   `build.zig` but wired into the demo, not acceptance.
 - `demo`: builds `examples/demo.zig` natively, runs it with cwd at the repo
