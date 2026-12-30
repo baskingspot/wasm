@@ -55,6 +55,8 @@ pub fn init(gpa: Allocator, initial_size: u32, max_elements: u32) error{OutOfMem
 }
 
 pub fn deinit(self: *Table) void {
+    Funcref.hold();
+    defer Funcref.unhold();
     const external = self.owner == null;
     for (self.entries) |handle| {
         if (self.tracks(handle)) Funcref.release(handle, external);
@@ -109,6 +111,9 @@ pub fn fill(self: *Table, start: u32, ref: ?FuncRef, count: u32) Error!void {
     const range = self.checkedRange(start, count) orelse return error.TableOutOfBounds;
     const slice = self.entries[range.start..range.stop];
     const external = self.owner == null;
+    // Old entries stay in the table until the memset.
+    Funcref.hold();
+    defer Funcref.unhold();
     const val = Funcref.toHandle(ref);
     // Retain every new occurrence before releasing any old one so filling a
     // range with a handle already in it cannot drop the last reference.
@@ -137,6 +142,9 @@ pub fn copyFrom(dest: *Table, src: *const Table, dst: u32, src_off: u32, count: 
     const source = src.entries[src_range.start..src_range.stop];
     const destination = dest.entries[dst_range.start..dst_range.stop];
     const external = dest.owner == null;
+    // Old destination entries stay in the table until the memmove.
+    Funcref.hold();
+    defer Funcref.unhold();
     for (source) |handle| {
         if (dest.tracks(handle)) Funcref.retain(handle, external);
     }

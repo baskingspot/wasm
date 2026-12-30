@@ -13,6 +13,7 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const testing = std.testing;
 const Thread = std.Thread;
+const builtin = @import("builtin");
 
 const Call = @import("Call.zig");
 const Funcref = @import("Funcref.zig");
@@ -131,18 +132,27 @@ var next_instance_id: atomic.Value(u64) = .init(1);
 threadlocal var live_cores: ?*Core = null;
 threadlocal var in_gc: bool = false;
 threadlocal var execution_depth: u32 = 0;
-threadlocal var execution_dirty: bool = false;
+/// Collector passes on this thread. Tests assert which releases scan.
+threadlocal var test_collections: u32 = 0;
 
+/// Guest stack slots hold uncounted references, so a Core that reaches zero
+/// references during a call is left for the collector at the outermost exit.
 fn enterExecution() void {
+    Funcref.hold();
     execution_depth += 1;
 }
 
 fn leaveExecution() void {
     assert(execution_depth > 0);
     execution_depth -= 1;
-    if (execution_depth != 0 or !execution_dirty) return;
-    execution_dirty = false;
-    collectUnreachable();
+    Funcref.unhold();
+}
+
+/// Requests a collection. The collector's own releases never need another:
+/// every survivor was marked through a path that avoids the swept Cores.
+fn scheduleCollection() void {
+    if (in_gc) return;
+    Funcref.schedule(&collectUnreachable);
 }
 
 fn freshInstanceId() u64 {
@@ -170,51 +180,55 @@ fn handleOwnerCore(handle: u64) ?*Core {
     return @ptrCast(@alignCast(owner_ptr));
 }
 
-fn gcEnqueue(head: *?*Core, tail: *?*Core, core: *Core) void {
+/// Marks `core` and pushes it on the stack of Cores whose edges are unread.
+fn gcPush(pending: *?*Core, core: *Core) void {
     if (core.destroying or core.gc_mark) return;
     core.gc_mark = true;
-    core.gc_queue_next = null;
-    if (tail.*) |last| last.gc_queue_next = core else head.* = core;
-    tail.* = core;
+    core.gc_pending_next = pending.*;
+    pending.* = core;
 }
 
-fn gcEnqueueCoreEdges(head: *?*Core, tail: *?*Core, core: *Core) void {
-    for (core.retained_imports.items) |target| gcEnqueue(head, tail, target);
+fn gcPushEdges(pending: *?*Core, core: *Core) void {
+    for (core.retained_imports.items) |target| gcPush(pending, target);
     const raw = &core.module.raw;
     const tstart: usize = @intCast(importCount(raw, .table));
     for (0..raw.tables.len) |i| {
         const table = core.tables[tstart + i];
         for (table.entries) |handle| {
-            if (handleOwnerCore(handle)) |target| gcEnqueue(head, tail, target);
+            if (handleOwnerCore(handle)) |target| gcPush(pending, target);
         }
     }
     const gstart: usize = @intCast(importCount(raw, .global));
     for (0..raw.globals.len) |i| {
         const global = core.globals[gstart + i];
         if (global.valtype != .funcref) continue;
-        if (handleOwnerCore(global.getSlot())) |target| gcEnqueue(head, tail, target);
+        if (handleOwnerCore(global.getSlot())) |target| gcPush(pending, target);
     }
 }
 
 /// Sweeps unreachable internal Core cycles. Roots are Cores with at least one
 /// external reference (a live Instance or a host-owned table/global handle).
+/// Runs only outside every `Funcref.hold` scope, so each slot it reads is
+/// current and no Core is partly destroyed.
 fn collectUnreachable() void {
+    assert(execution_depth == 0);
+    assert(!in_gc);
     in_gc = true;
     defer in_gc = false;
+    if (builtin.is_test) test_collections += 1;
 
     var core = live_cores;
     while (core) |current| : (core = current.gc_next) current.gc_mark = false;
 
-    var head: ?*Core = null;
-    var tail: ?*Core = null;
+    var pending: ?*Core = null;
     core = live_cores;
     while (core) |current| : (core = current.gc_next) {
-        if (current.external_refs > 0) gcEnqueue(&head, &tail, current);
+        if (current.external_refs > 0) gcPush(&pending, current);
     }
-    while (head) |current| {
-        head = current.gc_queue_next;
-        current.gc_queue_next = null;
-        gcEnqueueCoreEdges(&head, &tail, current);
+    while (pending) |current| {
+        pending = current.gc_pending_next;
+        current.gc_pending_next = null;
+        gcPushEdges(&pending, current);
     }
 
     var has_collect = false;
@@ -313,7 +327,7 @@ pub const Core = struct {
     gc_prev: ?*Core,
     gc_next: ?*Core,
     gc_mark: bool,
-    gc_queue_next: ?*Core,
+    gc_pending_next: ?*Core,
     gc_collecting: bool,
 
     pub fn init(
@@ -345,7 +359,7 @@ pub const Core = struct {
             .gc_prev = null,
             .gc_next = null,
             .gc_mark = false,
-            .gc_queue_next = null,
+            .gc_pending_next = null,
             .gc_collecting = false,
         };
     }
@@ -365,12 +379,7 @@ pub const Core = struct {
         if (self.destroying) return;
         assert(self.refs > 0);
         self.refs -= 1;
-        if (self.refs != 0) return;
-        if (execution_depth == 0) {
-            self.destroy();
-        } else {
-            execution_dirty = true;
-        }
+        self.settle();
     }
 
     pub fn releaseExternal(self: *Core) void {
@@ -379,25 +388,24 @@ pub const Core = struct {
         assert(self.external_refs > 0);
         self.refs -= 1;
         self.external_refs -= 1;
-        if (self.refs == 0) {
-            if (execution_depth == 0) {
-                self.destroy();
-            } else {
-                execution_dirty = true;
-            }
-            return;
-        }
+        self.settle();
+    }
+
+    /// Handles a dropped reference. An external root is reachable. Without
+    /// one, the last reference destroys the Core, and any other reference may
+    /// come from a cycle that this release cut off.
+    fn settle(self: *Core) void {
         if (self.external_refs != 0) return;
-        if (execution_depth == 0) {
-            if (!in_gc) collectUnreachable();
-        } else {
-            execution_dirty = true;
-        }
+        if (self.refs == 0 and execution_depth == 0) return self.destroy();
+        scheduleCollection();
     }
 
     fn destroy(self: *Core) void {
         if (self.destroying) return;
         self.destroying = true;
+        // Collect only after this Core is unregistered and freed.
+        Funcref.hold();
+        defer Funcref.unhold();
         const gpa = self.gpa;
         const raw = &self.module.raw;
 
@@ -610,6 +618,11 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
     const limits = options.limits;
     const diagnostics = options.diagnostics;
 
+    // The collector cannot see this Core's edges until `registerCore`, and a
+    // failed spawn releases them one by one.
+    Funcref.hold();
+    defer Funcref.unhold();
+
     var state: SpawnState = .{
         .gpa = gpa,
         .raw = raw,
@@ -727,6 +740,8 @@ pub fn spawn(gpa: Allocator, module: *const Module, options: SpawnOptions) Spawn
 pub fn deinit(self: *Instance) void {
     assert(!self.running);
     const gpa = self.gpa;
+    Funcref.hold();
+    defer Funcref.unhold();
     self.releaseResults();
     gpa.free(self.values);
     gpa.free(self.frames);
@@ -1235,6 +1250,8 @@ fn initDefinedTables(
     }
 }
 
+/// Applies segments in order and drops each one as it is applied, so a trap
+/// leaves the trapping segment and every later one undropped.
 fn initSegments(
     self: *Instance,
     raw: *const RawModule,
@@ -1242,7 +1259,10 @@ fn initSegments(
 ) SpawnError!void {
     const validated = &self.module.validated;
     for (raw.elements, 0..) |segment, i| {
-        const offset_ops = validated.elem_offsets[i] orelse continue;
+        const offset_ops = validated.elem_offsets[i] orelse {
+            if (segment.mode == .declarative) self.elem_dropped[i] = true;
+            continue;
+        };
         const start: u32 = @truncate(try self.evalConst(offset_ops));
         const table = self.tables[segment.table_index];
         const exprs = validated.elem_inits[i];
@@ -1259,9 +1279,7 @@ fn initSegments(
         for (exprs, 0..) |expr, j| {
             try table.set(start + @as(u32, @intCast(j)), self.core.elemRef(expr));
         }
-    }
-    for (raw.elements, 0..) |segment, i| {
-        if (segment.mode != .passive) self.elem_dropped[i] = true;
+        self.elem_dropped[i] = true;
     }
     for (raw.data, 0..) |segment, i| {
         const offset_ops = validated.data_offsets[i] orelse continue;
@@ -1274,9 +1292,7 @@ fn initSegments(
             setDiagnostics(diagnostics, segment.offset_bytes, null, "data segment out of bounds");
             return error.MemoryOutOfBounds;
         };
-    }
-    for (raw.data, 0..) |segment, i| {
-        if (segment.mode != .passive) self.data_dropped[i] = true;
+        self.data_dropped[i] = true;
     }
 }
 
@@ -3201,6 +3217,293 @@ test "unreachable core cycles collect without teardown allocations" {
     try testing.expectEqual(@as(?*Core, null), live_cores);
     try testing.expectEqual(allocations, failing.allocations);
     try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+}
+
+/// Spawns the module `build` writes. The Core keeps the compiled backing.
+fn spawnBuilt(comptime build: anytype, imports: []const Import) !Instance {
+    const gpa = testing.allocator;
+    var wire: TestWasm = undefined;
+    defer wire.deinit();
+    try build(gpa, &wire);
+    var module: Module = try .compile(gpa, wire.list.items, .{});
+    defer module.deinit();
+    return Instance.spawn(gpa, &module, .{ .imports = imports });
+}
+
+fn tableBinding(table: *Table) [1]Import {
+    return .{.{ .module = "env", .name = "tab", .table = table }};
+}
+
+/// Checks the number of registered Cores. A failure sweeps stranded Cores so
+/// they do not outlive this test's allocator.
+fn expectLiveCores(expected: usize) !void {
+    var count: usize = 0;
+    var core = live_cores;
+    while (core) |current| : (core = current.gc_next) count += 1;
+    errdefer collectUnreachable();
+    try testing.expectEqual(expected, count);
+}
+
+/// Two instances that hold each other: B imports A's table and stores its own
+/// function, which returns 0xc3, in it.
+const CorePair = struct {
+    a: Instance,
+    b: Instance,
+
+    fn init() !CorePair {
+        var a = try spawnBuilt(buildTableProvider, &.{});
+        errdefer a.deinit();
+        const imports = tableBinding(a.exportTable("tab").?);
+        const b = try spawnBuilt(buildSharedTableWriter, &imports);
+        return .{ .a = a, .b = b };
+    }
+
+    fn deinit(self: *CorePair) void {
+        self.a.deinit();
+        self.b.deinit();
+        self.* = undefined;
+    }
+};
+
+test "collection keeps a core that only another core reaches" {
+    var a = try spawnBuilt(buildTableProvider, &.{});
+    const table = a.exportTable("tab").?;
+    const imports = tableBinding(table);
+    var c = try spawnBuilt(buildTableCaller, &imports);
+    var b = try spawnBuilt(buildI32Provider, &.{});
+    try table.set(0, b.funcRef(0));
+
+    // C is the only root. It reaches B through A's table.
+    a.deinit();
+    b.deinit();
+    try expectLiveCores(3);
+    try testing.expectEqual(@as(i32, 33), (try c.call("call", .{0})).single().i32);
+    c.deinit();
+    try expectLiveCores(0);
+}
+
+test "a core cycle collects when a third instance imported its table" {
+    var pair: CorePair = try .init();
+    const imports = tableBinding(pair.a.exportTable("tab").?);
+    var c = try spawnBuilt(buildTableCaller, &imports);
+    pair.deinit();
+
+    try testing.expectEqual(@as(i32, 0xc3), (try c.call("call", .{0})).single().i32);
+    try expectLiveCores(3);
+    c.deinit();
+    try expectLiveCores(0);
+}
+
+test "a core cycle collects when a third instance held its function" {
+    var pair: CorePair = try .init();
+    var c = try spawnBuilt(buildDefinedTableCaller, &.{});
+    try c.exportTable("tab").?.set(0, pair.b.funcRef(0));
+    pair.deinit();
+
+    try testing.expectEqual(@as(i32, 0xc3), (try c.call("call", .{})).single().i32);
+    try expectLiveCores(3);
+    c.deinit();
+    try expectLiveCores(0);
+}
+
+test "clearing the last edge into a core cycle collects it at once" {
+    const Clear = enum { set, fill, copy, guest };
+    for (std.enums.values(Clear)) |clear| {
+        var empty: Table = try .init(testing.allocator, 1, 1);
+        defer empty.deinit();
+        var c = try spawnBuilt(buildDefinedTableCaller, &.{});
+        defer c.deinit();
+        const table = c.exportTable("tab").?;
+        const imports = tableBinding(table);
+        var clearer = try spawnBuilt(buildClearingProvider, &imports);
+        defer clearer.deinit();
+
+        var pair: CorePair = try .init();
+        try table.set(0, pair.b.funcRef(0));
+        pair.deinit();
+        try expectLiveCores(4);
+
+        switch (clear) {
+            .set => try table.set(0, null),
+            .fill => try table.fill(0, null, 1),
+            .copy => try table.copyFrom(&empty, 0, 0, 1),
+            .guest => {
+                const results = try clearer.call("f", .{});
+                try testing.expectEqual(@as(i32, 33), results.single().i32);
+            },
+        }
+        try expectLiveCores(2);
+        try testing.expectError(error.UninitializedElement, c.call("call", .{}));
+    }
+}
+
+test "results keep a cleared core cycle until the next call ends" {
+    var c = try spawnBuilt(buildDefinedTableCaller, &.{});
+    defer c.deinit();
+    var pair: CorePair = try .init();
+    try c.exportTable("tab").?.set(0, pair.b.funcRef(0));
+    pair.deinit();
+
+    const f = (try c.call("clear", .{})).single().funcref.?;
+    try expectLiveCores(3);
+    try testing.expectEqual(@as(i32, 0xc3), (try c.callRef(f, &.{})).single().i32);
+    try expectLiveCores(1);
+}
+
+test "a failed spawn that joins a retained core collects with it" {
+    var a = try spawnBuilt(buildTableProvider, &.{});
+    const imports = tableBinding(a.exportTable("tab").?);
+    var c = try spawnBuilt(buildTableCaller, &imports);
+    a.deinit();
+    try testing.expectError(
+        error.MemoryOutOfBounds,
+        spawnBuilt(buildFailedSpawnWriter, &imports),
+    );
+    try testing.expectEqual(@as(i32, 7), (try c.call("call", .{0})).single().i32);
+    c.deinit();
+    try expectLiveCores(0);
+}
+
+/// Module exporting a three-entry table.
+fn buildWideTable(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    const table_sec = [_]u8{ 0x01, 0x70, 0x00, 0x03 };
+    w.section(4, &table_sec);
+    w.exportSection(&.{.{ .name = "tab", .kind = 1, .index = 0 }});
+}
+
+test "a bulk table write that strands a cycle midway collects once at the end" {
+    const Write = enum { fill, copy };
+    for (std.enums.values(Write)) |write| {
+        var owner = try spawnBuilt(buildWideTable, &.{});
+        defer owner.deinit();
+        const table = owner.exportTable("tab").?;
+        var pair: CorePair = try .init();
+        var single = try spawnBuilt(buildI32Provider, &.{});
+        const f = single.funcRef(0).?;
+        try table.set(0, pair.b.funcRef(0));
+        try table.set(1, f);
+        try table.set(2, if (write == .fill) f else null);
+        pair.deinit();
+        single.deinit();
+        try expectLiveCores(4);
+
+        const before = test_collections;
+        switch (write) {
+            .fill => {
+                try table.fill(0, null, 3);
+                try testing.expectEqual(before + 1, test_collections);
+                try expectLiveCores(1);
+            },
+            .copy => {
+                // Overlapping: entry 0 drops the cycle and takes entry 1.
+                try table.copy(0, 1, 2);
+                try testing.expectEqual(before + 1, test_collections);
+                try expectLiveCores(2);
+                try testing.expectEqual(@as(?FuncRef, f), try table.get(0));
+                try testing.expectEqual(@as(?FuncRef, null), try table.get(1));
+                const results = try owner.callRef(f, &.{});
+                try testing.expectEqual(@as(i32, 33), results.single().i32);
+            },
+        }
+    }
+}
+
+test "releases that cannot strand a core do not scan" {
+    const before = test_collections;
+    var a = try spawnBuilt(buildTableProvider, &.{});
+    const table = a.exportTable("tab").?;
+    const imports = tableBinding(table);
+    var c = try spawnBuilt(buildTableCaller, &imports);
+    var single = try spawnBuilt(buildI32Provider, &.{});
+
+    // Edges to a Core whose Instance is live.
+    for (0..4) |_| {
+        try table.set(0, single.funcRef(0));
+        try testing.expectEqual(@as(i32, 33), (try c.call("call", .{0})).single().i32);
+        try table.fill(0, null, 1);
+    }
+    // Consumers go before the instances they import from.
+    single.deinit();
+    c.deinit();
+    a.deinit();
+    try testing.expectEqual(before, test_collections);
+    try expectLiveCores(0);
+}
+
+/// Body that runs `op segment 0` (`table.init` or `memory.init`) for one item
+/// at 0 and returns 1.
+fn segmentInitBody(op: u8, segment: u8) [14]u8 {
+    return .{ 0, 0x41, 0, 0x41, 0, 0x41, 1, 0xfc, op, segment, 0, 0x41, 1, 0x0b };
+}
+
+/// Segment 2 is out of bounds for a four-entry table. Function `i` runs
+/// `table.init` from segment `i`; segment 0 stores all four functions.
+fn buildElemTrap(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{ 0, 0, 0, 0 });
+    const elem_sec = [_]u8{
+        0x04,
+        0x00, 0x41, 0x00, 0x0b, 0x04, 0x00, 0x01, 0x02, 0x03, // active at 0
+        0x03, 0x00, 0x01, 0x00, // declarative
+        0x00, 0x41, 0x04, 0x0b, 0x01, 0x00, // active at 4
+        0x03, 0x00, 0x01, 0x00, // declarative
+    };
+    w.section(9, &elem_sec);
+    w.codeSection(&.{
+        &segmentInitBody(0x0c, 0),
+        &segmentInitBody(0x0c, 1),
+        &segmentInitBody(0x0c, 2),
+        &segmentInitBody(0x0c, 3),
+    });
+}
+
+/// Data segment 1 starts one byte past a one-page memory. Function `i` runs
+/// `memory.init` from segment `i`.
+fn buildDataTrap(gpa: Allocator, w: *TestWasm) !void {
+    w.* = .init(gpa);
+    w.typeSection(&.{"\x60\x00\x01\x7f"});
+    w.tableImport("env", "tab");
+    w.funcSection(&.{ 0, 0 });
+    const memory_sec = [_]u8{ 0x01, 0x00, 0x01 };
+    w.section(5, &memory_sec);
+    const elem_sec = [_]u8{ 0x01, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x01 };
+    w.section(9, &elem_sec);
+    w.section(12, &.{2});
+    w.codeSection(&.{ &segmentInitBody(0x08, 0), &segmentInitBody(0x08, 1) });
+    // i32.const 65536 in signed LEB128 is 0x80 0x80 0x04.
+    const data_sec = [_]u8{
+        0x02,
+        0x00, 0x41, 0x00, 0x0b, 0x01, 'a', // active at 0
+        0x00, 0x41, 0x80, 0x80, 0x04, 0x0b, 0x01, 'b', // active at 65536
+    };
+    w.section(11, &data_sec);
+}
+
+test "a spawn trap drops only the segments applied before it" {
+    var caller = try spawnBuilt(buildI32Provider, &.{});
+    defer caller.deinit();
+    var table: Table = try .init(testing.allocator, 4, 4);
+    defer table.deinit();
+    const imports = tableBinding(&table);
+
+    try testing.expectError(error.TableOutOfBounds, spawnBuilt(buildElemTrap, &imports));
+    var refs: [4]FuncRef = undefined;
+    for (&refs, 0..) |*ref, i| ref.* = (try table.get(@intCast(i))).?;
+    for (refs[0..2]) |ref| {
+        try testing.expectError(error.TableOutOfBounds, caller.callRef(ref, &.{}));
+    }
+    for (refs[2..]) |ref| {
+        try testing.expectEqual(@as(i32, 1), (try caller.callRef(ref, &.{})).single().i32);
+    }
+
+    try testing.expectError(error.MemoryOutOfBounds, spawnBuilt(buildDataTrap, &imports));
+    const applied = (try table.get(0)).?;
+    const trapped = (try table.get(1)).?;
+    try testing.expectError(error.MemoryOutOfBounds, caller.callRef(applied, &.{}));
+    try testing.expectEqual(@as(i32, 1), (try caller.callRef(trapped, &.{})).single().i32);
 }
 
 /// Provider whose function clears the imported table entry before returning.

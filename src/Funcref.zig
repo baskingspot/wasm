@@ -7,9 +7,40 @@
 //! to a 64-bit slot. Zero is the null funcref.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const testing = std.testing;
 
 pub const Handle = u64;
+
+pub const Collector = *const fn () void;
+
+/// Open `hold` scopes on this thread.
+threadlocal var hold_depth: u32 = 0;
+/// Collector to run when the last scope closes.
+threadlocal var scheduled: ?Collector = null;
+
+/// Defers collection until the matching `unhold`. A caller that releases
+/// several references, or releases one before it overwrites the slot, holds
+/// so the collector never reads a stale slot. Scopes nest.
+pub fn hold() void {
+    hold_depth += 1;
+}
+
+/// Closes a `hold` scope. The outermost one runs a scheduled collector once.
+pub fn unhold() void {
+    assert(hold_depth > 0);
+    hold_depth -= 1;
+    if (hold_depth != 0) return;
+    const collector = scheduled orelse return;
+    scheduled = null;
+    collector();
+}
+
+/// Runs `collector` now, or once at the outermost `unhold`.
+pub fn schedule(collector: Collector) void {
+    if (hold_depth == 0) return collector();
+    scheduled = collector;
+}
 
 /// Retain/release hooks supplied by the owning instance so tables and globals
 /// can keep a Core alive without importing Instance.
@@ -76,6 +107,31 @@ fn probeRelease(context: *anyopaque, external: bool) void {
 }
 
 const test_ops: Ops = .{ .retain = &probeRetain, .release = &probeRelease };
+
+var test_collections: u32 = 0;
+
+fn countCollection() void {
+    test_collections += 1;
+}
+
+test "schedule runs once when the outermost hold closes" {
+    test_collections = 0;
+    schedule(&countCollection);
+    try testing.expectEqual(@as(u32, 1), test_collections);
+
+    hold();
+    schedule(&countCollection);
+    hold();
+    schedule(&countCollection);
+    unhold();
+    try testing.expectEqual(@as(u32, 1), test_collections);
+    unhold();
+    try testing.expectEqual(@as(u32, 2), test_collections);
+
+    hold();
+    unhold();
+    try testing.expectEqual(@as(u32, 2), test_collections);
+}
 
 test "null is handle zero and has no owner" {
     try testing.expectEqual(@as(Handle, 0), toHandle(null));
